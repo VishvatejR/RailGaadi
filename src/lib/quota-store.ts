@@ -368,14 +368,15 @@ export function resolveProviderAccountingPolicy(
 
   const defaultLimits: Record<QuotaProviderId, number> = {
     railradar: 500,
-    opentopography: 500,
+    // Free non-academic OpenTopography accounts allow 50 req/24h; default conservatively to 30/24h.
+    opentopography: 30,
     openweather: 50_000,
     overpass: 1_000,
   };
   const defaultShortWindows: Record<QuotaProviderId, UpstreamShortWindowConfig> = {
     // Conservative 5 req / 60s sliding-window default respects RailRadar 10 req/min Hobby limit cleanly.
     railradar: { maxRequests: 5, windowMs: 60_000 },
-    opentopography: { maxRequests: 15, windowMs: 60_000 },
+    opentopography: { maxRequests: 12, windowMs: 60_000 },
     openweather: { maxRequests: 50, windowMs: 60_000 },
     overpass: { maxRequests: 10, windowMs: 60_000 },
   };
@@ -385,6 +386,13 @@ export function resolveProviderAccountingPolicy(
   if (explicitLimitRaw) {
     const parsed = Number.parseInt(explicitLimitRaw, 10);
     if (!Number.isInteger(parsed) || parsed <= 0 || String(parsed) !== explicitLimitRaw) {
+      hasInvalidPeriodConfig = true;
+    } else if (
+      provider === "opentopography" &&
+      process.env.OPENTOPOGRAPHY_COMMERCIAL_APPROVED?.trim() !== "1" &&
+      parsed > 50
+    ) {
+      // Unapproved commercial free accounts cannot safely exceed the 50 req/24h provider cap.
       hasInvalidPeriodConfig = true;
     } else {
       limit = parsed;

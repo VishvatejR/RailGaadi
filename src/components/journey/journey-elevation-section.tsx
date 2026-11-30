@@ -416,13 +416,35 @@ export function JourneyElevationSection({
           />
 
           {/* Dataset Provenance & Attribution */}
-          <div className="flex flex-col gap-1 border-t border-line-subtle pt-3 text-[11px] text-ink-muted sm:flex-row sm:items-center sm:justify-between">
-            <p className="tabular-nums">
-              {profile.datasetLabel} · {profile.resolutionApproxLabel} ·{" "}
-              {profile.samplingIntervalKm.toFixed(1)} km interval ({profile.samplingMethod})
-              · {profile.verticalDatum}
-            </p>
-            <p>{profile.attribution}</p>
+          <div className="flex flex-col gap-1.5 border-t border-line-subtle pt-3 text-[11px] text-ink-muted">
+            <div className="flex flex-col gap-1 sm:flex-row sm:items-center sm:justify-between">
+              <p className="tabular-nums">
+                {profile.datasetLabel} · {profile.resolutionApproxLabel} ·{" "}
+                {profile.samplingIntervalKm.toFixed(1)} km interval ({profile.samplingMethod})
+                · {profile.verticalDatum}
+              </p>
+              {!profile.isSimulated ? (
+                <div className="flex flex-wrap items-center gap-3 shrink-0">
+                  <a
+                    href="https://portal.opentopography.org/"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="font-medium text-ink underline underline-offset-2 hover:text-accent"
+                  >
+                    OpenTopography
+                  </a>
+                  <a
+                    href="https://doi.org/10.5069/G9028PQB"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="font-medium text-ink underline underline-offset-2 hover:text-accent"
+                  >
+                    COP90 DOI
+                  </a>
+                </div>
+              ) : null}
+            </div>
+            <p className="leading-relaxed">{profile.attribution}</p>
           </div>
         </div>
       ) : null}

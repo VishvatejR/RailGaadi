@@ -367,12 +367,33 @@ export function getServerDeploymentPolicy(
     process.env.OPENTOPOGRAPHY_COMMERCIAL_APPROVED,
     false
   );
-  if (elevationFlag.malformed || elevationCommercialFlag.malformed) {
+  const elevationPrivatePersonalFlag = parseStrictBooleanEnv(
+    process.env.OPENTOPOGRAPHY_PRIVATE_PERSONAL_USE_APPROVED,
+    false
+  );
+  const ownerOnlyAccessAttestedFlag = parseStrictBooleanEnv(
+    process.env.DEPLOYMENT_OWNER_ONLY_ACCESS_ATTESTED,
+    false
+  );
+  const elevationAccountingPolicy = resolveProviderAccountingPolicy("opentopography");
+  if (
+    elevationFlag.malformed ||
+    elevationCommercialFlag.malformed ||
+    elevationPrivatePersonalFlag.malformed ||
+    ownerOnlyAccessAttestedFlag.malformed ||
+    elevationAccountingPolicy.hasInvalidPeriodConfig
+  ) {
     hasInvalidConfig = true;
   }
   const hasElevationKey =
     Boolean(overrides.hasOpenTopoKeyOverride) ||
     hasNonEmptyEnv("OPENTOPOGRAPHY_API_KEY");
+
+  const elevationUsageApproved =
+    elevationCommercialFlag.value ||
+    (isRestrictedProd &&
+      elevationPrivatePersonalFlag.value &&
+      ownerOnlyAccessAttestedFlag.value);
 
   let elevation: FeatureGateStatus;
   if (isPortfolioMode) {
@@ -380,20 +401,28 @@ export function getServerDeploymentPolicy(
       "disabled-by-policy",
       "Live OpenTopography elevation requests are disabled in portfolio mode."
     );
-  } else if (elevationFlag.malformed || elevationCommercialFlag.malformed) {
+  } else if (
+    elevationFlag.malformed ||
+    elevationCommercialFlag.malformed ||
+    elevationPrivatePersonalFlag.malformed ||
+    ownerOnlyAccessAttestedFlag.malformed ||
+    elevationAccountingPolicy.hasInvalidPeriodConfig
+  ) {
     elevation = gateDisabled(
       "invalid-configuration",
-      "Elevation policy configuration is invalid."
+      "Elevation policy or quota configuration is invalid."
     );
   } else if (!elevationFlag.value) {
     elevation = gateDisabled(
       isRestrictedProd ? "disabled-by-policy" : "disabled-by-flag",
       "Terrain elevation profiling is disabled by deployment policy."
     );
-  } else if (isRestrictedProd && !elevationCommercialFlag.value) {
+  } else if (isRestrictedProd && !elevationUsageApproved) {
     elevation = gateDisabled(
       "missing-commercial-approval",
-      "OpenTopography elevation is disabled in production without explicit commercial licensing approval."
+      elevationPrivatePersonalFlag.value && !ownerOnlyAccessAttestedFlag.value
+        ? "OpenTopography private personal-use mode requires DEPLOYMENT_OWNER_ONLY_ACCESS_ATTESTED=1 in restricted production."
+        : "OpenTopography elevation is disabled in production without explicit commercial licensing or private personal-use approval."
     );
   } else if (isRestrictedProd && !durableQuotaAvailable) {
     elevation = gateDisabled(
@@ -411,7 +440,11 @@ export function getServerDeploymentPolicy(
       "OpenTopography API credentials are not configured."
     );
   } else {
-    elevation = gateEnabled("Controlled terrain elevation profiling enabled.");
+    elevation = gateEnabled(
+      elevationCommercialFlag.value
+        ? "Controlled terrain elevation profiling enabled."
+        : "Controlled private personal-use terrain elevation profiling enabled."
+    );
   }
 
   // 5. OpenWeather Weather Intelligence

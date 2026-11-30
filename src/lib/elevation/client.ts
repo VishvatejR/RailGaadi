@@ -161,30 +161,48 @@ function assertServerOnly(): void {
 }
 
 /**
- * Commercial OpenTopography activation stays disabled unless explicitly approved; free API keys
- * are permitted strictly for local, non-commercial development & verification.
+ * Commercial OpenTopography activation stays disabled unless explicitly approved; private personal
+ * hosted use requires restricted-production + explicit owner-only deployment attestation, and
+ * portfolio deployments are unconditionally barred from live OpenTopography requests.
  */
 function assertNonCommercialOrApproved(deps: ElevationServiceDependencies): void {
-  if (deps.allowNonCommercialLocal === true || deps.fetchFn !== undefined) {
+  const policy = getServerDeploymentPolicy({
+    hasOpenTopoKeyOverride: Boolean(deps.apiKey),
+    allowNonCommercialElevationLocal: deps.allowNonCommercialLocal,
+  });
+
+  if (policy.mode === "portfolio") {
+    throw new ElevationServiceError(
+      "COMMERCIAL_DISABLED",
+      403,
+      "Live OpenTopography elevation requests are disabled in portfolio mode."
+    );
+  }
+
+  if (policy.mode === "test" || policy.mode === "local-development") {
     return;
   }
-  const commercialApproved = process.env.OPENTOPOGRAPHY_COMMERCIAL_APPROVED === "1";
+
+  const commercialApproved = process.env.OPENTOPOGRAPHY_COMMERCIAL_APPROVED?.trim() === "1";
   if (commercialApproved) {
     return;
   }
 
-  // Local non-commercial verification is permitted ONLY in verified dev/test modes,
-  // never in restricted-production regardless of OPENTOPOGRAPHY_NONCOMMERCIAL_LOCAL.
-  const isDevOrTest =
-    process.env.NODE_ENV === "development" || process.env.NODE_ENV === "test";
-  if (isDevOrTest && process.env.APP_DEPLOYMENT_MODE?.trim().toLowerCase() !== "restricted-production") {
+  const privatePersonalApproved =
+    policy.mode === "restricted-production" &&
+    process.env.OPENTOPOGRAPHY_PRIVATE_PERSONAL_USE_APPROVED?.trim() === "1" &&
+    process.env.DEPLOYMENT_OWNER_ONLY_ACCESS_ATTESTED?.trim() === "1";
+  if (privatePersonalApproved) {
     return;
   }
 
   throw new ElevationServiceError(
     "COMMERCIAL_DISABLED",
     403,
-    "OpenTopography elevation downloads are restricted in production until commercial licensing and dataset attribution approvals are enabled."
+    process.env.OPENTOPOGRAPHY_PRIVATE_PERSONAL_USE_APPROVED?.trim() === "1" &&
+      process.env.DEPLOYMENT_OWNER_ONLY_ACCESS_ATTESTED?.trim() !== "1"
+      ? "OpenTopography private personal-use mode requires DEPLOYMENT_OWNER_ONLY_ACCESS_ATTESTED=1 in restricted production."
+      : "OpenTopography elevation downloads are restricted in production until commercial licensing or private personal-use approvals are enabled."
   );
 }
 

@@ -16,7 +16,7 @@ export const OPENTOPOGRAPHY_COP90_EXPLANATION =
   "Sampled terrain elevation along the railway route. Actual track elevation may differ, particularly at bridges and tunnels.";
 
 export const OPENTOPOGRAPHY_ATTRIBUTION =
-  "Copernicus GLO-90 Digital Elevation Model via OpenTopography (EGM2008 geoid). Non-commercial exploration only.";
+  "Copernicus Global Digital Elevation Model GLO-90 (COP90), distributed by OpenTopography (doi:10.5069/G9028PQB). © DLR e.V. 2010–2014 and © Airbus Defence and Space GmbH 2014–2018 provided under COPERNICUS by the European Union and ESA (EGM2008 geoid).";
 
 function interpolateElevationAtChainage(
   samples: readonly ElevationSamplePoint[],

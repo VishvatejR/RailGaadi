@@ -7714,6 +7714,7 @@ test("Step 20.4B: Production live RailRadar + MapTiler CSP + OpenWeather officia
     process.env.UPSTASH_REDIS_REST_TOKEN = "tok_test";
     process.env.QUOTA_STORE_DEPLOYED_VERIFIED = "1";
     process.env.RAILRADAR_ACCOUNT_ID = "free-hobby-primary";
+    process.env.RAILRADAR_API_KEY = "rr_test";
     process.env.RAILRADAR_PERIOD_ID = "railradar-cycle-until-2026-12-25";
     process.env.RAILRADAR_PERIOD_LIMIT = "30";
     process.env.RAILRADAR_LIVE_ENABLED = "1";
@@ -8216,6 +8217,302 @@ test("Step 20.5: Shared Upstash journey context bridges independent serverless i
       }
     );
     assert.equal(stillOkJourney.trainNumber, "12951");
+  } finally {
+    for (const k of Object.keys(process.env)) {
+      if (!(k in prevEnv)) delete process.env[k];
+    }
+    for (const [k, v] of Object.entries(prevEnv)) {
+      if (v !== undefined) process.env[k] = v;
+    }
+  }
+});
+
+test("Step 20.6: OpenTopography private non-commercial terrain activation, portfolio isolation, quota bounds, and COP90 attribution", async () => {
+  const { getServerDeploymentPolicy } = require("@/lib/policy");
+  const { resolveProviderAccountingPolicy } = require("@/lib/quota-store");
+  const { UpstashRestQuotaStoreBackend, buildQuotaStorageKeys } = require("@/lib/quota-upstash");
+  const { createQuotaState } = require("@/lib/railradar/quota");
+  const { persistSharedEnrichmentJourneyContext } = require("@/lib/railradar/context");
+  const { handleTrainElevationGet } = require("@/lib/elevation/handler");
+  const { createElevationQuotaState } = require("@/lib/elevation/quota");
+  const { OPENTOPOGRAPHY_ATTRIBUTION } = require("@/lib/elevation/profile");
+
+  const prevEnv = { ...process.env };
+  try {
+    // 1. Default conservative accounting cap stays <= 50/24h and >50 without commercial approval fails closed
+    delete process.env.OPENTOPOGRAPHY_COMMERCIAL_APPROVED;
+    delete process.env.OPENTOPOGRAPHY_PERIOD_LIMIT;
+    const defaultOtPolicy = resolveProviderAccountingPolicy("opentopography", Date.UTC(2026, 10, 30));
+    assert.equal(defaultOtPolicy.period.limit, 30);
+    assert.deepEqual(defaultOtPolicy.shortWindow, { maxRequests: 12, windowMs: 60_000 });
+    assert.equal(defaultOtPolicy.hasInvalidPeriodConfig, false);
+
+    process.env.OPENTOPOGRAPHY_PERIOD_LIMIT = "51";
+    const overFreeLimit = resolveProviderAccountingPolicy("opentopography", Date.UTC(2026, 10, 30));
+    assert.equal(overFreeLimit.hasInvalidPeriodConfig, true);
+    delete process.env.OPENTOPOGRAPHY_PERIOD_LIMIT;
+
+    // 2. Disabled by default in restricted-production without approval flags
+    process.env.NODE_ENV = "production";
+    process.env.APP_DEPLOYMENT_MODE = "restricted-production";
+    delete process.env.PORTFOLIO_MODE_ENABLED;
+    process.env.UPSTASH_REDIS_REST_URL = "https://safe-db.upstash.io";
+    process.env.UPSTASH_REDIS_REST_TOKEN = "tok_test";
+    process.env.QUOTA_STORE_DEPLOYED_VERIFIED = "1";
+    process.env.OPENTOPOGRAPHY_ACCOUNT_ID = "ot-personal-primary";
+    process.env.OPENTOPOGRAPHY_API_KEY = "ot_test_key";
+    process.env.ELEVATION_ENABLED = "1";
+    process.env.OPENTOPOGRAPHY_COMMERCIAL_APPROVED = "0";
+    delete process.env.OPENTOPOGRAPHY_PRIVATE_PERSONAL_USE_APPROVED;
+    delete process.env.DEPLOYMENT_OWNER_ONLY_ACCESS_ATTESTED;
+
+    let pol = getServerDeploymentPolicy();
+    assert.equal(pol.elevation.enabled, false);
+    assert.equal(pol.elevation.reason, "missing-commercial-approval");
+
+    const dense = buildDemoJourneyFixture("dense", "12951", "2026-11-24");
+    const liveCompactJourney = {
+      ...dense,
+      isDemo: false,
+      departureDate: "2026-11-30",
+      routeGeometry: {
+        ...dense.routeGeometry,
+        scheduledRoute: buildCompactElevationGeometry(),
+        hasValidTrackGeometry: true,
+        hasSchematicFallback: false,
+      },
+    };
+
+    // Untrusted request headers (even forged vercel/auth headers) NEVER authorize private-use elevation
+    const unapprovedRes = await handleTrainElevationGet(
+      new NextRequest("https://example.invalid/api/trains/12951/elevation?date=2026-11-30", {
+        headers: {
+          "x-vercel-id": "iad1::spoofed",
+          authorization: "Bearer spoofed",
+          cookie: "_vercel_jwt=spoofed",
+        },
+      }),
+      "12951",
+      {
+        quotaState: createElevationQuotaState({ devBudgetLimit: null }),
+        fetchFn: async () => new Response("", { status: 500 }),
+      }
+    );
+    assert.equal(unapprovedRes.status, 403);
+    assert.equal((await unapprovedRes.json()).error.code, "COMMERCIAL_DISABLED");
+
+    // 3. Private personal use WITHOUT explicit owner-only access attestation fails closed (403)
+    process.env.OPENTOPOGRAPHY_PRIVATE_PERSONAL_USE_APPROVED = "1";
+    pol = getServerDeploymentPolicy();
+    assert.equal(pol.elevation.enabled, false);
+    assert.equal(pol.elevation.reason, "missing-commercial-approval");
+    assert.ok(pol.elevation.message.includes("DEPLOYMENT_OWNER_ONLY_ACCESS_ATTESTED"));
+
+    // 4. Malformed flag values fail closed
+    process.env.DEPLOYMENT_OWNER_ONLY_ACCESS_ATTESTED = "yes";
+    pol = getServerDeploymentPolicy();
+    assert.equal(pol.elevation.enabled, false);
+    assert.equal(pol.elevation.reason, "invalid-configuration");
+
+    // 5. Portfolio deployments NEVER allow live OpenTopography services even with both flags set
+    process.env.APP_DEPLOYMENT_MODE = "portfolio";
+    process.env.DEPLOYMENT_OWNER_ONLY_ACCESS_ATTESTED = "1";
+    pol = getServerDeploymentPolicy();
+    assert.equal(pol.elevation.enabled, false);
+    assert.equal(pol.elevation.reason, "disabled-by-policy");
+    const portfolioRes = await handleTrainElevationGet(
+      new NextRequest("https://example.invalid/api/trains/12951/elevation?date=2026-11-30"),
+      "12951",
+      {
+        quotaState: createElevationQuotaState({ devBudgetLimit: null }),
+        fetchFn: async () => new Response("", { status: 500 }),
+      }
+    );
+    assert.equal(portfolioRes.status, 503);
+    assert.equal((await portfolioRes.json()).error.code, "FEATURE_DISABLED");
+
+    // 6. Full restricted-production + private personal use + attestation succeeds with shared Redis context & COP90 attribution, while Overpass remains blocked!
+    process.env.APP_DEPLOYMENT_MODE = "restricted-production";
+    process.env.OPENTOPOGRAPHY_PERIOD_LIMIT = "30";
+    delete process.env.OPENTOPOGRAPHY_PERIOD_START_ISO;
+    delete process.env.OPENTOPOGRAPHY_PERIOD_END_ISO;
+    process.env.RAILRADAR_ACCOUNT_ID = "free-hobby-primary";
+    process.env.RAILRADAR_API_KEY = "rr_test";
+    process.env.RAILRADAR_PERIOD_ID = "railradar-cycle-until-2026-12-25";
+    process.env.RAILRADAR_PERIOD_LIMIT = "30";
+    process.env.RAILRADAR_LIVE_ENABLED = "1";
+    process.env.RAILRADAR_USAGE_RIGHTS_APPROVED = "1";
+    process.env.MAPTILER_ENABLED = "1";
+    process.env.MAPTILER_PRODUCTION_KEY_READY = "1";
+    process.env.NEXT_PUBLIC_MAPTILER_KEY = "pk_mock";
+    process.env.WEATHER_ENABLED = "1";
+    process.env.OPENWEATHER_BRAND_COMPLIANCE_APPROVED = "1";
+    process.env.OPENWEATHER_ACCOUNT_ID = "ow-acct";
+    process.env.OPENWEATHER_API_KEY = "ow_test";
+    delete process.env.DISCOVERY_ENABLED;
+    delete process.env.OVERPASS_PROVIDER_VERIFIED;
+
+    pol = getServerDeploymentPolicy();
+    assert.equal(pol.elevation.enabled, true);
+    assert.equal(pol.liveTracking.enabled, true);
+    assert.equal(pol.mapTiles.enabled, true);
+    assert.equal(pol.weather.enabled, true);
+    assert.equal(pol.discovery.enabled, false);
+
+    let nowMs = Date.UTC(2026, 10, 30, 8, 0, 0);
+    const harness = createInMemoryUpstashRestHarness({ serverNowFn: () => nowMs });
+    const backend = new UpstashRestQuotaStoreBackend({
+      restUrl: "https://ot-priv-test.upstash.io",
+      restToken: "tok_ot_priv",
+      fetchFn: harness.fetchFn,
+      implementationStage: "deployed-store-verified",
+    });
+
+    const utcDayId = new Date(nowMs).toISOString().slice(0, 10);
+    const otDayPeriod = resolveProviderAccountingPolicy("opentopography", nowMs).period;
+    assert.equal(otDayPeriod.periodId, `opentopography-utc-${utcDayId}`);
+    assert.equal(otDayPeriod.limit, 30);
+    await backend.initializeAccountingPeriod({
+      provider: "opentopography",
+      accountScope: "opentopography:ot-personal-primary",
+      period: otDayPeriod,
+      initialCount: 2,
+      nowMs,
+    });
+
+    const instanceA = createQuotaState({ devBudgetLimit: null, sharedBackend: backend });
+    await persistSharedEnrichmentJourneyContext({
+      quotaState: instanceA,
+      journey: liveCompactJourney,
+      backend,
+      nowMs,
+    });
+
+    const sampleTiff = createSyntheticElevationGeoTiff({
+      width: 12,
+      height: 12,
+      originX: 72.81,
+      originY: 19.17,
+      resX: 0.006,
+      resY: -0.006,
+      values: (r, c) => 45 + r * 10 + c * 6,
+    });
+
+    let otFetchCount = 0;
+    const elevQuota = createElevationQuotaState({ devBudgetLimit: null, sharedBackend: backend });
+    const elevSuccessRes = await handleTrainElevationGet(
+      new NextRequest("https://example.invalid/api/trains/12951/elevation?date=2026-11-30"),
+      "12951",
+      {
+        railRadarQuotaState: createQuotaState({ devBudgetLimit: null, sharedBackend: backend }),
+        quotaState: elevQuota,
+        quotaStoreBackend: backend,
+        now: () => nowMs,
+        fetchFn: async () => {
+          otFetchCount += 1;
+          return new Response(sampleTiff, {
+            status: 200,
+            headers: { "Content-Type": "image/tiff" },
+          });
+        },
+      }
+    );
+    assert.equal(elevSuccessRes.status, 200);
+    assert.equal(otFetchCount, 1);
+    const elevBody = await elevSuccessRes.json();
+    assert.equal(elevBody.isSimulated, false);
+    assert.equal(elevBody.attribution, OPENTOPOGRAPHY_ATTRIBUTION);
+    assert.ok(elevBody.attribution.includes("doi:10.5069/G9028PQB"));
+    assert.ok(elevBody.attribution.includes("COPERNICUS"));
+
+    // 7. Provider error (429) triggers zero automatic retries and records cooldown
+    let errFetchCount = 0;
+    const errRes = await handleTrainElevationGet(
+      new NextRequest("https://example.invalid/api/trains/12951/elevation?date=2026-11-30"),
+      "12951",
+      {
+        railRadarQuotaState: createQuotaState({ devBudgetLimit: null, sharedBackend: backend }),
+        quotaState: createElevationQuotaState({ devBudgetLimit: null, sharedBackend: backend }),
+        quotaStoreBackend: backend,
+        now: () => nowMs,
+        fetchFn: async () => {
+          errFetchCount += 1;
+          return new Response("Rate limit exceeded", { status: 429, headers: { "Retry-After": "45" } });
+        },
+      }
+    );
+    assert.equal(errRes.status, 429);
+    assert.equal(errFetchCount, 1);
+
+    // 8. Quota exhaustion blocks before upstream HTTP dispatch (`429 PROVIDER_QUOTA_EXCEEDED`, 0 fetches)
+    const keys = buildQuotaStorageKeys({
+      provider: "opentopography",
+      accountScope: "opentopography:ot-personal-primary",
+      periodId: otDayPeriod.periodId,
+    });
+    harness.deleteKey(keys.blockedUntilKey);
+    await backend.initializeAccountingPeriod({
+      provider: "opentopography",
+      accountScope: "opentopography:ot-personal-primary",
+      period: otDayPeriod,
+      initialCount: 30,
+      nowMs,
+    });
+    let blockedFetchCount = 0;
+    const exhaustedRes = await handleTrainElevationGet(
+      new NextRequest("https://example.invalid/api/trains/12951/elevation?date=2026-11-30"),
+      "12951",
+      {
+        railRadarQuotaState: createQuotaState({ devBudgetLimit: null, sharedBackend: backend }),
+        quotaState: createElevationQuotaState({ devBudgetLimit: null, sharedBackend: backend }),
+        quotaStoreBackend: backend,
+        now: () => nowMs,
+        fetchFn: async () => {
+          blockedFetchCount += 1;
+          return new Response("", { status: 200 });
+        },
+      }
+    );
+    assert.equal(exhaustedRes.status, 429);
+    assert.equal((await exhaustedRes.json()).error.code, "PROVIDER_QUOTA_EXCEEDED");
+    assert.equal(blockedFetchCount, 0);
+
+    // 9. Expired Redis journey context -> 409 JOURNEY_GEOMETRY_EXPIRED with 0 fetches
+    nowMs += 2 * 60 * 60 * 1000;
+    const otNextDayPeriod = resolveProviderAccountingPolicy("opentopography", nowMs).period;
+    await backend.initializeAccountingPeriod({
+      provider: "opentopography",
+      accountScope: "opentopography:ot-personal-primary",
+      period: otNextDayPeriod,
+      initialCount: 0,
+      nowMs,
+    });
+    const expiredCtxRes = await handleTrainElevationGet(
+      new NextRequest("https://example.invalid/api/trains/12951/elevation?date=2026-11-30"),
+      "12951",
+      {
+        railRadarQuotaState: createQuotaState({ devBudgetLimit: null, sharedBackend: backend }),
+        quotaState: createElevationQuotaState({ devBudgetLimit: null, sharedBackend: backend }),
+        quotaStoreBackend: backend,
+        now: () => nowMs,
+        fetchFn: async () => new Response("", { status: 200 }),
+      }
+    );
+    assert.equal(expiredCtxRes.status, 409);
+    assert.equal((await expiredCtxRes.json()).error.code, "JOURNEY_GEOMETRY_EXPIRED");
+
+    // 10. Elevation route exports Hobby-compatible maxDuration & UI preserves clickable official links
+    const elevRouteSrc = fs.readFileSync(
+      path.join(srcRoot, "app/api/trains/[number]/elevation/route.ts"),
+      "utf8"
+    );
+    assert.ok(/export const maxDuration = 180\b/.test(elevRouteSrc));
+    const elevUiSrc = fs.readFileSync(
+      path.join(srcRoot, "components/journey/journey-elevation-section.tsx"),
+      "utf8"
+    );
+    assert.ok(elevUiSrc.includes("https://portal.opentopography.org/"));
+    assert.ok(elevUiSrc.includes("https://doi.org/10.5069/G9028PQB"));
   } finally {
     for (const k of Object.keys(process.env)) {
       if (!(k in prevEnv)) delete process.env[k];
