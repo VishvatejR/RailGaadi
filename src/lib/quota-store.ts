@@ -163,6 +163,21 @@ export interface QuotaStoreBackend {
     readonly initialCount: number;
     readonly nowMs: number;
   }): Promise<void>;
+  readSharedJourneyContext?(params: {
+    readonly liveKey: string;
+    readonly staticKey: string;
+  }): Promise<{
+    readonly liveRaw: string | null;
+    readonly staticRaw: string | null;
+  }>;
+  writeSharedJourneyContext?(params: {
+    readonly liveKey: string;
+    readonly liveJson: string;
+    readonly liveTtlMs: number;
+    readonly staticKey: string;
+    readonly staticJson: string;
+    readonly staticTtlMs: number;
+  }): Promise<void>;
 }
 
 const PROCESS_LOCAL_BACKEND_INFO = Object.freeze({

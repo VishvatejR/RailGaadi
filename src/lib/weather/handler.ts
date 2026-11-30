@@ -5,7 +5,8 @@ import {
   isSupportedWeatherDemoVariant,
 } from "../capabilities";
 import { getServerDeploymentPolicy } from "../policy";
-import { resolveEnrichmentJourneyContext } from "../railradar/context";
+import { QuotaStoreFailureError } from "../quota-store";
+import { resolveSharedEnrichmentJourneyContext } from "../railradar/context";
 import { buildDemoJourneyFixture } from "../railradar/demo-fixtures";
 import { createNoStoreHeaders, extractClientKey } from "../railradar/http";
 import {
@@ -172,18 +173,31 @@ export async function handleTrainWeatherGet(
 
     const railQuota = deps.railRadarQuotaState ?? getSharedQuotaState();
     const nowMs = deps.now?.() ?? Date.now();
-    const resolvedContext = resolveEnrichmentJourneyContext({
-      quotaState: railQuota,
-      trainNumber,
-      departureDate,
-      nowMs,
-    });
+    let resolvedContext = null;
+    try {
+      resolvedContext = await resolveSharedEnrichmentJourneyContext({
+        quotaState: railQuota,
+        trainNumber,
+        departureDate,
+        backend: deps.quotaStoreBackend,
+        nowMs,
+      });
+    } catch (err) {
+      if (err instanceof QuotaStoreFailureError) {
+        throw new WeatherServiceError(
+          "PROVIDER_ERROR",
+          503,
+          "Shared railway route context store is temporarily unavailable. Please try again shortly."
+        );
+      }
+      throw err;
+    }
 
     if (!resolvedContext) {
       throw new WeatherServiceError(
         "JOURNEY_EXPIRED",
         409,
-        "Cached railway route context is unavailable or expired. Reload the journey page first before requesting weather."
+        "Journey route context is unavailable or expired on the server. Reload the journey page first to refresh railway coordinates before requesting weather."
       );
     }
 

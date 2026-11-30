@@ -4,7 +4,8 @@ import {
   isSupportedDemoJourneyTrainNumber,
 } from "../capabilities";
 import { getServerDeploymentPolicy } from "../policy";
-import { resolveEnrichmentJourneyContext } from "../railradar/context";
+import { QuotaStoreFailureError } from "../quota-store";
+import { resolveSharedEnrichmentJourneyContext } from "../railradar/context";
 import { buildDemoJourneyFixture } from "../railradar/demo-fixtures";
 import { createNoStoreHeaders, extractClientKey } from "../railradar/http";
 import {
@@ -158,18 +159,31 @@ export async function handleTrainElevationGet(
 
     const railQuota = deps.railRadarQuotaState ?? getSharedQuotaState();
     const nowMs = deps.now?.() ?? Date.now();
-    const resolvedContext = resolveEnrichmentJourneyContext({
-      quotaState: railQuota,
-      trainNumber,
-      departureDate,
-      nowMs,
-    });
+    let resolvedContext = null;
+    try {
+      resolvedContext = await resolveSharedEnrichmentJourneyContext({
+        quotaState: railQuota,
+        trainNumber,
+        departureDate,
+        backend: deps.quotaStoreBackend,
+        nowMs,
+      });
+    } catch (err) {
+      if (err instanceof QuotaStoreFailureError) {
+        throw new ElevationServiceError(
+          "PROVIDER_ERROR",
+          503,
+          "Shared railway route context store is temporarily unavailable. Please try again shortly."
+        );
+      }
+      throw err;
+    }
 
     if (!resolvedContext) {
       throw new ElevationServiceError(
         "JOURNEY_GEOMETRY_EXPIRED",
         409,
-        "Trusted railway route geometry is not cached on the server or has expired. Reload the journey page first before generating elevation."
+        "Validated railway route geometry is unavailable or expired on the server. Reload the journey page first before generating terrain elevation."
       );
     }
 

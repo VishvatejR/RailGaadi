@@ -1,3 +1,8 @@
+import type { QuotaStoreBackend } from "../quota-store";
+import {
+  buildSharedJourneyContextKeys,
+  getAuthoritativeSharedQuotaBackend,
+} from "../quota-upstash";
 import {
   buildLiveCacheKey,
   buildRouteCacheKey,
@@ -558,4 +563,342 @@ export function resolveEnrichmentJourneyContext(params: {
     journey: buildStaticOnlyJourneyView(effectiveStaticCtx, nowMs),
     staticContext: effectiveStaticCtx,
   };
+}
+
+interface SharedLiveJourneySnapshot {
+  readonly schemaVersion: 1;
+  readonly journey: TrainJourneyResponse;
+  readonly stopSequenceFingerprint: string;
+  readonly liveExpiresAtMs: number;
+}
+
+interface SharedStaticRouteSnapshot {
+  readonly schemaVersion: 1;
+  readonly staticContext: StaticRouteContext;
+  readonly expiresAtMs: number;
+}
+
+function areStopCoordinatesValid(
+  stops: readonly { readonly coordinates: { readonly lat: number; readonly lng: number } | null }[]
+): boolean {
+  for (const stop of stops) {
+    if (stop.coordinates === null) {
+      continue;
+    }
+    const { lat, lng } = stop.coordinates;
+    if (
+      !Number.isFinite(lat) ||
+      !Number.isFinite(lng) ||
+      lat < -90 ||
+      lat > 90 ||
+      lng < -180 ||
+      lng > 180
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function buildMinimalValidatedSharedJourney(
+  journey: TrainJourneyResponse
+): TrainJourneyResponse {
+  return {
+    trainNumber: journey.trainNumber,
+    trainName: journey.trainName,
+    trainType: journey.trainType,
+    trainCategory: journey.trainCategory,
+    origin: journey.origin,
+    destination: journey.destination,
+    departureDate: journey.departureDate,
+    runDays: [...journey.runDays],
+    status: journey.status,
+    isLive: journey.isLive,
+    trackingMode: journey.trackingMode,
+    delayMinutes: journey.delayMinutes,
+    lastUpdatedAt: journey.lastUpdatedAt,
+    evaluatedAt: journey.evaluatedAt,
+    freshnessTier: journey.freshnessTier,
+    observationAgeSeconds: journey.observationAgeSeconds,
+    isStale: journey.isStale,
+    staleAgeMinutes: journey.staleAgeMinutes,
+    progress: journey.progress,
+    previousHalt: journey.previousHalt,
+    nextHalt: journey.nextHalt,
+    destinationStop: journey.destinationStop,
+    exceptions: journey.exceptions,
+    stops: journey.stops,
+    routeGeometry: journey.routeGeometry,
+    cached: true,
+    polling: journey.polling,
+    isDemo: false,
+    isStaticContextOnly: false,
+  };
+}
+
+function parseValidatedSharedLiveSnapshot(params: {
+  readonly raw: string | null;
+  readonly normalizedTrain: string;
+  readonly departureDate: string;
+  readonly nowMs: number;
+}): SharedLiveJourneySnapshot | null {
+  if (!params.raw) {
+    return null;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(params.raw);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object") {
+    return null;
+  }
+  const obj = parsed as Partial<SharedLiveJourneySnapshot>;
+  if (
+    obj.schemaVersion !== 1 ||
+    typeof obj.liveExpiresAtMs !== "number" ||
+    !Number.isFinite(obj.liveExpiresAtMs) ||
+    params.nowMs >= obj.liveExpiresAtMs ||
+    !obj.journey ||
+    typeof obj.journey !== "object"
+  ) {
+    return null;
+  }
+  const j = obj.journey;
+  if (
+    j.isDemo ||
+    j.isStaticContextOnly ||
+    typeof j.trainNumber !== "string" ||
+    j.trainNumber.trim().toUpperCase() !== params.normalizedTrain ||
+    j.departureDate !== params.departureDate ||
+    !Array.isArray(j.stops) ||
+    j.stops.length === 0 ||
+    !areStopCoordinatesValid(j.stops)
+  ) {
+    return null;
+  }
+  const expectedFp = computeStopSequenceFingerprint(j.stops);
+  if (obj.stopSequenceFingerprint !== expectedFp) {
+    return null;
+  }
+  if (j.routeGeometry?.scheduledRoute && j.routeGeometry.scheduledRoute.trainNumberMatches === false) {
+    return null;
+  }
+  return {
+    schemaVersion: 1,
+    journey: j,
+    stopSequenceFingerprint: expectedFp,
+    liveExpiresAtMs: obj.liveExpiresAtMs,
+  };
+}
+
+function parseValidatedSharedStaticSnapshot(params: {
+  readonly raw: string | null;
+  readonly normalizedTrain: string;
+  readonly departureDate: string;
+  readonly nowMs: number;
+}): SharedStaticRouteSnapshot | null {
+  if (!params.raw) {
+    return null;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(params.raw);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object") {
+    return null;
+  }
+  const obj = parsed as Partial<SharedStaticRouteSnapshot>;
+  if (
+    obj.schemaVersion !== 1 ||
+    typeof obj.expiresAtMs !== "number" ||
+    !Number.isFinite(obj.expiresAtMs) ||
+    params.nowMs >= obj.expiresAtMs ||
+    !obj.staticContext ||
+    typeof obj.staticContext !== "object"
+  ) {
+    return null;
+  }
+  const ctx = obj.staticContext;
+  const isoExpiresMs = Date.parse(ctx.expiresAtIso);
+  if (Number.isFinite(isoExpiresMs) && params.nowMs >= isoExpiresMs) {
+    return null;
+  }
+  if (
+    typeof ctx.trainNumber !== "string" ||
+    ctx.trainNumber.trim().toUpperCase() !== params.normalizedTrain ||
+    ctx.departureDate !== params.departureDate ||
+    !Array.isArray(ctx.stops) ||
+    ctx.stops.length === 0 ||
+    !areStopCoordinatesValid(ctx.stops)
+  ) {
+    return null;
+  }
+  const expectedFp = computeStopSequenceFingerprint(ctx.stops);
+  if (ctx.stopSequenceFingerprint !== expectedFp) {
+    return null;
+  }
+  if (ctx.routeGeometry?.scheduledRoute && ctx.routeGeometry.scheduledRoute.trainNumberMatches === false) {
+    return null;
+  }
+  return {
+    schemaVersion: 1,
+    staticContext: ctx,
+    expiresAtMs: obj.expiresAtMs,
+  };
+}
+
+/**
+ * Awaited SSR/live persistence of validated railway enrichment context into Upstash Redis
+ * under versioned `railgaadi:ctx:v1:*` keys with bounded TTLs (`120s` live, `60m` static).
+ * Keeps quota keys untouched and never breaks an already-paid journey render on write errors.
+ */
+export async function persistSharedEnrichmentJourneyContext(params: {
+  readonly quotaState: RailRadarQuotaState;
+  readonly journey: TrainJourneyResponse;
+  readonly backend?: QuotaStoreBackend | null;
+  readonly nowMs?: number;
+}): Promise<void> {
+  const nowMs = params.nowMs ?? Date.now();
+  const staticCtx = saveStaticRouteContextFromLiveJourney(
+    params.quotaState,
+    params.journey,
+    nowMs
+  );
+  if (
+    !staticCtx ||
+    params.journey.isDemo ||
+    params.journey.isStaticContextOnly ||
+    params.journey.stops.length === 0
+  ) {
+    return;
+  }
+
+  let activeBackend: QuotaStoreBackend | null = null;
+  try {
+    activeBackend = getAuthoritativeSharedQuotaBackend(
+      params.backend ?? params.quotaState.sharedBackend
+    );
+  } catch {
+    return;
+  }
+
+  if (!activeBackend || typeof activeBackend.writeSharedJourneyContext !== "function") {
+    return;
+  }
+
+  const normalizedTrain = params.journey.trainNumber.trim().toUpperCase();
+  const keys = buildSharedJourneyContextKeys(normalizedTrain, params.journey.departureDate);
+  const liveTtlMs = RAILRADAR_CACHE_CONFIG.liveCacheTtlMs;
+  const staticTtlMs = params.quotaState.staticRouteContextTtlMs;
+
+  const liveSnapshot: SharedLiveJourneySnapshot = {
+    schemaVersion: 1,
+    journey: buildMinimalValidatedSharedJourney(params.journey),
+    stopSequenceFingerprint: staticCtx.stopSequenceFingerprint,
+    liveExpiresAtMs: nowMs + liveTtlMs,
+  };
+  const staticSnapshot: SharedStaticRouteSnapshot = {
+    schemaVersion: 1,
+    staticContext: staticCtx,
+    expiresAtMs: nowMs + staticTtlMs,
+  };
+
+  try {
+    await activeBackend.writeSharedJourneyContext({
+      liveKey: keys.liveKey,
+      liveJson: JSON.stringify(liveSnapshot),
+      liveTtlMs,
+      staticKey: keys.staticKey,
+      staticJson: JSON.stringify(staticSnapshot),
+      staticTtlMs,
+    });
+  } catch {
+    // Preserve live SSR/API journey rendering if shared context caching fails transiently.
+  }
+}
+
+/**
+ * Resolves enrichment context locally first (0 Redis calls for warm live hits), then reads
+ * the versioned shared Redis context namespace (`railgaadi:ctx:v1:*`) across serverless
+ * instances cleanly without triggering upstream RailRadar API requests.
+ */
+export async function resolveSharedEnrichmentJourneyContext(params: {
+  readonly quotaState: RailRadarQuotaState;
+  readonly trainNumber: string;
+  readonly departureDate: string;
+  readonly backend?: QuotaStoreBackend | null;
+  readonly nowMs?: number;
+}): Promise<ResolvedEnrichmentJourneyContext | null> {
+  const nowMs = params.nowMs ?? Date.now();
+  const localResolved = resolveEnrichmentJourneyContext({
+    quotaState: params.quotaState,
+    trainNumber: params.trainNumber,
+    departureDate: params.departureDate,
+    nowMs,
+  });
+
+  if (localResolved?.source === "live-cache") {
+    return localResolved;
+  }
+
+  const activeBackend = getAuthoritativeSharedQuotaBackend(
+    params.backend ?? params.quotaState.sharedBackend
+  );
+
+  if (activeBackend && typeof activeBackend.readSharedJourneyContext === "function") {
+    const normalizedTrain = params.trainNumber.trim().toUpperCase();
+    const keys = buildSharedJourneyContextKeys(normalizedTrain, params.departureDate);
+    const { liveRaw, staticRaw } = await activeBackend.readSharedJourneyContext(keys);
+
+    const sharedStatic = parseValidatedSharedStaticSnapshot({
+      raw: staticRaw,
+      normalizedTrain,
+      departureDate: params.departureDate,
+      nowMs,
+    });
+    if (sharedStatic) {
+      const staticKey = buildStaticRouteContextKey(normalizedTrain, params.departureDate);
+      params.quotaState.staticRouteContextCache.set(
+        staticKey,
+        sharedStatic.staticContext,
+        nowMs,
+        Math.max(1000, sharedStatic.expiresAtMs - nowMs)
+      );
+    }
+
+    const sharedLive = parseValidatedSharedLiveSnapshot({
+      raw: liveRaw,
+      normalizedTrain,
+      departureDate: params.departureDate,
+      nowMs,
+    });
+    if (sharedLive) {
+      const liveKey = buildLiveCacheKey(normalizedTrain, params.departureDate);
+      params.quotaState.liveCache.set(
+        liveKey,
+        sharedLive.journey,
+        nowMs,
+        Math.max(1000, sharedLive.liveExpiresAtMs - nowMs)
+      );
+      return {
+        source: "live-cache",
+        journey: sharedLive.journey,
+        staticContext: sharedStatic?.staticContext ?? localResolved?.staticContext ?? null,
+      };
+    }
+
+    if (sharedStatic) {
+      return {
+        source: "static-route-context",
+        journey: buildStaticOnlyJourneyView(sharedStatic.staticContext, nowMs),
+        staticContext: sharedStatic.staticContext,
+      };
+    }
+  }
+
+  return localResolved;
 }

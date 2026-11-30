@@ -28,6 +28,48 @@ const DEFAULT_UPSTASH_TIMEOUT_MS = 2000;
 const MIN_UPSTASH_TIMEOUT_MS = 500;
 const MAX_UPSTASH_TIMEOUT_MS = 10_000;
 const KEY_PREFIX = "railgaadi:quota:v1";
+const CONTEXT_KEY_PREFIX = "railgaadi:ctx:v1";
+const MAX_CONTEXT_JSON_BYTES = 1_500_000;
+const MAX_SHARED_LIVE_TTL_MS = 5 * 60 * 1000;
+const MAX_SHARED_STATIC_TTL_MS = 60 * 60 * 1000;
+
+export function buildSharedJourneyContextKeys(
+  trainNumber: string,
+  departureDate: string
+): {
+  readonly liveKey: string;
+  readonly staticKey: string;
+} {
+  const safeTrain = encodeURIComponent(trainNumber.trim().toUpperCase());
+  const safeDate = departureDate.trim();
+  return {
+    liveKey: `${CONTEXT_KEY_PREFIX}:live:${safeTrain}:${safeDate}`,
+    staticKey: `${CONTEXT_KEY_PREFIX}:static:${safeTrain}:${safeDate}`,
+  };
+}
+
+function validateSharedJourneyContextKey(key: string): void {
+  if (
+    !/^railgaadi:ctx:v1:(live|static):[A-Za-z0-9._%-]{1,80}:\d{4}-\d{2}-\d{2}$/.test(key) ||
+    key.startsWith(KEY_PREFIX)
+  ) {
+    throw new QuotaStoreFailureError(
+      "QUOTA_STORE_UNCONFIGURED",
+      "Invalid shared journey context key namespace."
+    );
+  }
+}
+
+export const UPSTASH_WRITE_SHARED_CONTEXT_LUA = `
+local liveTtlMs = tonumber(ARGV[2])
+local staticTtlMs = tonumber(ARGV[4])
+if not liveTtlMs or liveTtlMs < 1000 or not staticTtlMs or staticTtlMs < 1000 then
+  return "ERR_INVALID_TTL"
+end
+redis.call("SET", KEYS[1], ARGV[1], "PX", liveTtlMs)
+redis.call("SET", KEYS[2], ARGV[3], "PX", staticTtlMs)
+return "OK"
+`.trim();
 
 /**
  * Atomic Lua check-and-reserve script (`1` Upstash REST command).
@@ -963,6 +1005,86 @@ return {"OK"}
     }
     const deleted = await this.executeCommand(["DEL", ...keys]);
     return typeof deleted === "number" ? deleted : Number.parseInt(String(deleted ?? "0"), 10) || 0;
+  }
+
+  /**
+   * Reads versioned ephemeral shared journey context snapshots (`live` and `static`)
+   * in 1 atomic Redis `MGET` without touching quota accounting namespaces.
+   */
+  async readSharedJourneyContext(params: {
+    readonly liveKey: string;
+    readonly staticKey: string;
+  }): Promise<{
+    readonly liveRaw: string | null;
+    readonly staticRaw: string | null;
+  }> {
+    validateSharedJourneyContextKey(params.liveKey);
+    validateSharedJourneyContextKey(params.staticKey);
+
+    const raw = await this.executeCommand(["MGET", params.liveKey, params.staticKey]);
+    if (!Array.isArray(raw) || raw.length < 2) {
+      throw new QuotaStoreFailureError(
+        "QUOTA_STORE_CORRUPTED",
+        "Unexpected shared context response from Upstash Redis."
+      );
+    }
+    return {
+      liveRaw: typeof raw[0] === "string" ? raw[0] : null,
+      staticRaw: typeof raw[1] === "string" ? raw[1] : null,
+    };
+  }
+
+  /**
+   * Atomically persists bounded-TTL validated live and static journey context snapshots
+   * in 1 Redis Lua command strictly inside the isolated `railgaadi:ctx:v1:*` namespace.
+   */
+  async writeSharedJourneyContext(params: {
+    readonly liveKey: string;
+    readonly liveJson: string;
+    readonly liveTtlMs: number;
+    readonly staticKey: string;
+    readonly staticJson: string;
+    readonly staticTtlMs: number;
+  }): Promise<void> {
+    validateSharedJourneyContextKey(params.liveKey);
+    validateSharedJourneyContextKey(params.staticKey);
+
+    if (
+      Buffer.byteLength(params.liveJson, "utf8") > MAX_CONTEXT_JSON_BYTES ||
+      Buffer.byteLength(params.staticJson, "utf8") > MAX_CONTEXT_JSON_BYTES
+    ) {
+      throw new QuotaStoreFailureError(
+        "QUOTA_STORE_UNCONFIGURED",
+        "Serialized journey context exceeds safe storage ceiling."
+      );
+    }
+
+    const boundedLiveTtlMs = Math.max(
+      1000,
+      Math.min(MAX_SHARED_LIVE_TTL_MS, Math.floor(params.liveTtlMs))
+    );
+    const boundedStaticTtlMs = Math.max(
+      1000,
+      Math.min(MAX_SHARED_STATIC_TTL_MS, Math.floor(params.staticTtlMs))
+    );
+
+    const result = await this.executeCommand([
+      "EVAL",
+      UPSTASH_WRITE_SHARED_CONTEXT_LUA,
+      2,
+      params.liveKey,
+      params.staticKey,
+      params.liveJson,
+      boundedLiveTtlMs,
+      params.staticJson,
+      boundedStaticTtlMs,
+    ]);
+    if (result !== "OK") {
+      throw new QuotaStoreFailureError(
+        "QUOTA_STORE_CORRUPTED",
+        "Unexpected shared context write status from Upstash Redis."
+      );
+    }
   }
 }
 

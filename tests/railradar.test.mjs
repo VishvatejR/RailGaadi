@@ -6287,8 +6287,15 @@ function createInMemoryUpstashRestHarness(harnessOptions = {}) {
     const cmd = String(args[0]).toUpperCase();
 
     if (cmd === "GET") {
-      const val = store.has(args[1]) ? store.get(args[1]) : null;
+      const nowTick = harnessOptions.serverNowFn ? harnessOptions.serverNowFn() : Date.now();
+      const val = readKey(args[1], nowTick);
       return new Response(JSON.stringify({ result: val }), { status: 200 });
+    }
+
+    if (cmd === "MGET") {
+      const nowTick = harnessOptions.serverNowFn ? harnessOptions.serverNowFn() : Date.now();
+      const results = args.slice(1).map((k) => readKey(k, nowTick));
+      return new Response(JSON.stringify({ result: results }), { status: 200 });
     }
 
     if (cmd === "DEL") {
@@ -6492,6 +6499,23 @@ function createInMemoryUpstashRestHarness(harnessOptions = {}) {
         }
         store.set(activeKey, String(pid));
         return new Response(JSON.stringify({ result: ["OK"] }), { status: 200 });
+      }
+
+      // 3b. Write shared ephemeral journey context (`railgaadi:ctx:v1:*`)
+      if (script.includes("ERR_INVALID_TTL")) {
+        const [liveKey, staticKey] = keys;
+        const [liveJson, liveTtlRaw, staticJson, staticTtlRaw] = argv;
+        const liveTtl = Number(liveTtlRaw);
+        const staticTtl = Number(staticTtlRaw);
+        if (!Number.isFinite(liveTtl) || liveTtl < 1000 || !Number.isFinite(staticTtl) || staticTtl < 1000) {
+          return new Response(JSON.stringify({ result: "ERR_INVALID_TTL" }), { status: 200 });
+        }
+        const nowTick = harnessOptions.serverNowFn ? harnessOptions.serverNowFn() : Date.now();
+        store.set(liveKey, String(liveJson));
+        expirations.set(liveKey, nowTick + liveTtl);
+        store.set(staticKey, String(staticJson));
+        expirations.set(staticKey, nowTick + staticTtl);
+        return new Response(JSON.stringify({ result: "OK" }), { status: 200 });
       }
 
       // 4. Rollover accounting period
@@ -7742,6 +7766,456 @@ test("Step 20.4B: Production live RailRadar + MapTiler CSP + OpenWeather officia
     );
     assert.ok(mapSource.includes("https://api.maptiler.com/resources/logo.svg"));
     assert.ok(mapSource.includes("https://www.maptiler.com"));
+  } finally {
+    for (const k of Object.keys(process.env)) {
+      if (!(k in prevEnv)) delete process.env[k];
+    }
+    for (const [k, v] of Object.entries(prevEnv)) {
+      if (v !== undefined) process.env[k] = v;
+    }
+  }
+});
+
+test("Step 20.5: Shared Upstash journey context bridges independent serverless instances without extra RailRadar calls or quota side effects", async () => {
+  const { UpstashRestQuotaStoreBackend, buildQuotaStorageKeys, buildSharedJourneyContextKeys } = require("@/lib/quota-upstash");
+  const { createQuotaState } = require("@/lib/railradar/quota");
+  const { getTrainLiveStatus } = require("@/lib/railradar/client");
+  const { handleTrainWeatherGet } = require("@/lib/weather/handler");
+  const { handleTrainElevationGet } = require("@/lib/elevation/handler");
+  const { handleTrainDiscoveryGet } = require("@/lib/discovery/handler");
+  const { getServerDeploymentPolicy } = require("@/lib/policy");
+
+  let clockMs = Date.UTC(2026, 10, 30, 6, 0, 0);
+  const harness = createInMemoryUpstashRestHarness({ serverNowFn: () => clockMs });
+  const backend = new UpstashRestQuotaStoreBackend({
+    restUrl: "https://ctx-test.upstash.io",
+    restToken: "tok_ctx_test",
+    fetchFn: harness.fetchFn,
+    implementationStage: "deployed-store-verified",
+  });
+
+  const railPeriod = {
+    periodId: "railradar-cycle-until-2026-12-25",
+    startsAtMs: 0,
+    endsAtMs: Number.MAX_SAFE_INTEGER,
+    limit: 30,
+    requireInitialized: true,
+  };
+  await backend.initializeAccountingPeriod({
+    provider: "railradar",
+    accountScope: "railradar:free-hobby-primary",
+    period: railPeriod,
+    initialCount: 9,
+    nowMs: clockMs,
+  });
+
+  const weatherPeriod = {
+    periodId: "openweather-cycle-2026-11",
+    startsAtMs: Date.UTC(2026, 10, 1),
+    endsAtMs: Date.UTC(2026, 11, 1),
+    limit: 1000,
+    requireInitialized: true,
+  };
+  await backend.initializeAccountingPeriod({
+    provider: "openweather",
+    accountScope: "openweather:ow-acct",
+    period: weatherPeriod,
+    initialCount: 4,
+    nowMs: clockMs,
+  });
+
+  const instanceA = createQuotaState({ devBudgetLimit: null, sharedBackend: backend });
+  const instanceB = createQuotaState({ devBudgetLimit: null, sharedBackend: backend });
+
+  let railRadarFetches = 0;
+  const mockRailPayload = buildSampleLiveEnvelope({
+    trainNumber: "12951",
+    startDate: "2026-11-30",
+    status: "running",
+    delayMinutes: 8,
+    isLive: true,
+    trackingMode: "real-time",
+    lastUpdatedAt: new Date(clockMs - 30_000).toISOString(),
+    currentLocation: {
+      stationCode: "BRC",
+      stationName: "Vadodara Jn",
+      sequence: 2,
+      status: "at-station",
+      isHalt: true,
+      distanceFromOriginKm: 392,
+      speedKmh: 0,
+      delayMinutes: 8,
+      coordinates: { lat: 22.3107, lng: 73.1812 },
+    },
+    previousHalt: {
+      stationCode: "MMCT",
+      stationName: "Mumbai Central",
+      sequence: 1,
+      distance: 0,
+    },
+    nextHalt: {
+      stationCode: "KOTA",
+      stationName: "Kota Jn",
+      sequence: 3,
+      distance: 920,
+    },
+    route: [
+      {
+        sequence: 1,
+        stationCode: "MMCT",
+        stationName: "Mumbai Central",
+        isHalt: true,
+        status: "departed",
+        scheduledDeparture: new Date(clockMs - 4 * 3600_000).toISOString(),
+        actualDeparture: new Date(clockMs - 4 * 3600_000).toISOString(),
+        provenance: "observed",
+        distance: 0,
+        lat: 18.9696,
+        lng: 72.8193,
+      },
+      {
+        sequence: 2,
+        stationCode: "BRC",
+        stationName: "Vadodara Jn",
+        isHalt: true,
+        status: "at-station",
+        scheduledArrival: new Date(clockMs + 15 * 60_000).toISOString(),
+        actualArrival: new Date(clockMs + 23 * 60_000).toISOString(),
+        provenance: "observed",
+        delayArrival: 8,
+        distance: 392,
+        lat: 22.3107,
+        lng: 73.1812,
+      },
+      {
+        sequence: 3,
+        stationCode: "KOTA",
+        stationName: "Kota Jn",
+        isHalt: true,
+        status: "upcoming",
+        scheduledArrival: new Date(clockMs + 2 * 3600_000).toISOString(),
+        estimatedArrival: new Date(clockMs + 2 * 3600_000 + 8 * 60_000).toISOString(),
+        provenance: "predicted",
+        delayArrival: 8,
+        distance: 920,
+        lat: 25.2232,
+        lng: 75.8797,
+      },
+      {
+        sequence: 4,
+        stationCode: "NDLS",
+        stationName: "New Delhi",
+        isHalt: true,
+        status: "upcoming",
+        scheduledArrival: new Date(clockMs + 4 * 3600_000).toISOString(),
+        estimatedArrival: new Date(clockMs + 4 * 3600_000 + 8 * 60_000).toISOString(),
+        provenance: "predicted",
+        delayArrival: 8,
+        distance: 1386,
+        lat: 28.6429,
+        lng: 77.2191,
+      },
+    ],
+    geometry: {
+      trainNumber: "12951",
+      geojson: {
+        type: "Feature",
+        geometry: {
+          type: "LineString",
+          coordinates: [
+            [72.8193, 18.9696],
+            [73.1812, 22.3107],
+            [75.8797, 25.2232],
+            [77.2191, 28.6429],
+          ],
+        },
+      },
+    },
+  });
+
+  let openWeatherFetches = 0;
+  const mockWeatherFetch = async (urlRaw) => {
+    openWeatherFetches += 1;
+    const u = new URL(urlRaw);
+    const lat = Number(u.searchParams.get("lat"));
+    const lng = Number(u.searchParams.get("lon"));
+    if (u.pathname.endsWith("/weather")) {
+      return new Response(
+        JSON.stringify({
+          coord: { lat, lon: lng },
+          name: "Vadodara Weather Station",
+          dt: Math.floor(clockMs / 1000),
+          main: { temp: 27, feels_like: 28, humidity: 55, pressure: 1012 },
+          wind: { speed: 3.1, deg: 180 },
+          clouds: { all: 10 },
+          visibility: 9000,
+          weather: [{ id: 800, main: "Clear", description: "clear sky", icon: "01d" }],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }
+    return new Response(
+      JSON.stringify({
+        city: { name: "Route Station", coord: { lat, lon: lng } },
+        list: [
+          {
+            dt: Math.floor((clockMs + 30 * 60_000) / 1000),
+            main: { temp: 26, feels_like: 26, humidity: 50, pressure: 1013 },
+            wind: { speed: 2.5, deg: 160 },
+            clouds: { all: 5 },
+            pop: 0,
+            weather: [{ id: 800, main: "Clear", description: "clear sky", icon: "01d" }],
+          },
+          {
+            dt: Math.floor((clockMs + 2 * 3600_000) / 1000),
+            main: { temp: 23, feels_like: 23, humidity: 48, pressure: 1014 },
+            wind: { speed: 2.0, deg: 150 },
+            clouds: { all: 0 },
+            pop: 0,
+            weather: [{ id: 800, main: "Clear", description: "clear sky", icon: "01d" }],
+          },
+          {
+            dt: Math.floor((clockMs + 4 * 3600_000) / 1000),
+            main: { temp: 19, feels_like: 19, humidity: 60, pressure: 1015 },
+            wind: { speed: 1.8, deg: 140 },
+            clouds: { all: 15 },
+            pop: 0,
+            weather: [{ id: 801, main: "Clouds", description: "few clouds", icon: "02d" }],
+          },
+        ],
+      }),
+      { status: 200, headers: { "Content-Type": "application/json" } }
+    );
+  };
+
+  const prevEnv = { ...process.env };
+  try {
+    process.env.RAILRADAR_ACCOUNT_ID = "free-hobby-primary";
+    process.env.RAILRADAR_PERIOD_ID = railPeriod.periodId;
+    process.env.RAILRADAR_PERIOD_LIMIT = String(railPeriod.limit);
+    delete process.env.RAILRADAR_PERIOD_START_ISO;
+    delete process.env.RAILRADAR_PERIOD_END_ISO;
+    process.env.OPENWEATHER_ACCOUNT_ID = "ow-acct";
+    process.env.OPENWEATHER_PERIOD_ID = weatherPeriod.periodId;
+    process.env.OPENWEATHER_PERIOD_START_ISO = new Date(weatherPeriod.startsAtMs).toISOString();
+    process.env.OPENWEATHER_PERIOD_END_ISO = new Date(weatherPeriod.endsAtMs).toISOString();
+    process.env.OPENWEATHER_PERIOD_LIMIT = String(weatherPeriod.limit);
+
+    // 1. Instance A fetches live journey once and persists shared context before returning
+    const loadedA = await getTrainLiveStatus(
+      { number: "12951", date: "2026-11-30", clientKey: "test-ssr" },
+      {
+        apiKey: "rr-secret",
+        quotaState: instanceA,
+        quotaStoreBackend: backend,
+        now: () => clockMs,
+        fetchFn: async () => {
+          railRadarFetches += 1;
+          return new Response(JSON.stringify(mockRailPayload), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        },
+      }
+    );
+    assert.equal(loadedA.trainNumber, "12951");
+    assert.equal(railRadarFetches, 1);
+
+    const railQuotaKeys = buildQuotaStorageKeys({
+      provider: "railradar",
+      accountScope: "railradar:free-hobby-primary",
+      periodId: railPeriod.periodId,
+    });
+    const ctxKeys = buildSharedJourneyContextKeys("12951", "2026-11-30");
+    assert.ok(ctxKeys.liveKey.startsWith("railgaadi:ctx:v1:live:"));
+    assert.ok(ctxKeys.staticKey.startsWith("railgaadi:ctx:v1:static:"));
+
+    // 2. Independent Instance B (empty local cache) handles Weather with ZERO additional RailRadar calls!
+    const weatherResB = await handleTrainWeatherGet(
+      new NextRequest("https://example.invalid/api/trains/12951/weather?date=2026-11-30"),
+      "12951",
+      {
+        apiKey: "ow-secret",
+        railRadarQuotaState: instanceB,
+        quotaStoreBackend: backend,
+        now: () => clockMs + 5_000,
+        fetchFn: mockWeatherFetch,
+      }
+    );
+    assert.equal(weatherResB.status, 200);
+    const weatherBodyB = await weatherResB.json();
+    assert.equal(weatherBodyB.trainNumber, "12951");
+    assert.equal(weatherBodyB.positionContext.kind, "provider-reported");
+    assert.ok(weatherBodyB.currentWeather);
+    assert.equal(railRadarFetches, 1);
+    assert.ok(openWeatherFetches >= 1);
+
+    // Confirm RailRadar counter stayed at 10 (9 + 1 live fetch) and was NOT touched by Instance B reads
+    const countAfterBRes = await harness.fetchFn("https://ctx-test.upstash.io", {
+      method: "POST",
+      body: JSON.stringify(["GET", railQuotaKeys.periodCounterKey]),
+    });
+    assert.equal((await countAfterBRes.json()).result, "10");
+
+    // 3. Also verify Elevation & Discovery handlers resolve Instance B shared context cleanly (and stay disabled in restricted prod by default)
+    const prodPolicyDefaults = getServerDeploymentPolicy();
+    if (process.env.NODE_ENV === "production") {
+      assert.equal(prodPolicyDefaults.elevation.enabled, false);
+      assert.equal(prodPolicyDefaults.discovery.enabled, false);
+    }
+    const emptyGeoRes = await handleTrainDiscoveryGet(
+      new NextRequest("https://example.invalid/api/trains/12951/discovery?date=2026-11-30&section=0"),
+      "12951",
+      {
+        railRadarQuotaState: createQuotaState({ devBudgetLimit: null, sharedBackend: backend }),
+        quotaStoreBackend: backend,
+        allowNonCommercialLocal: true,
+        now: () => clockMs + 6_000,
+        fetchFn: async () =>
+          new Response(JSON.stringify({ elements: [] }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+      }
+    );
+    assert.equal(emptyGeoRes.status, 200);
+    const emptyElevRes = await handleTrainElevationGet(
+      new NextRequest("https://example.invalid/api/trains/12951/elevation?date=2026-11-30"),
+      "12951",
+      {
+        apiKey: "ot-secret",
+        railRadarQuotaState: createQuotaState({ devBudgetLimit: null, sharedBackend: backend }),
+        quotaStoreBackend: backend,
+        allowNonCommercialLocal: true,
+        now: () => clockMs + 6_000,
+        fetchFn: async () =>
+          new Response(new Uint8Array([0]), { status: 400 }),
+      }
+    );
+    // Reaches OpenTopography client (not 409 context missing!), rejecting mock empty raster with 502
+    assert.notEqual(emptyElevRes.status, 409);
+    assert.equal(railRadarFetches, 1);
+
+    // 4. Advance clock past live TTL (120s) while keeping static TTL (60m): expired live does NOT fabricate live position
+    clockMs += 130_000;
+    const instanceC = createQuotaState({ devBudgetLimit: null, sharedBackend: backend });
+    const weatherStaticRes = await handleTrainWeatherGet(
+      new NextRequest("https://example.invalid/api/trains/12951/weather?date=2026-11-30"),
+      "12951",
+      {
+        apiKey: "ow-secret",
+        railRadarQuotaState: instanceC,
+        quotaStoreBackend: backend,
+        now: () => clockMs,
+        fetchFn: mockWeatherFetch,
+      }
+    );
+    assert.equal(weatherStaticRes.status, 200);
+    const weatherStaticBody = await weatherStaticRes.json();
+    assert.equal(weatherStaticBody.positionContext.kind, "unavailable");
+    assert.equal(weatherStaticBody.currentWeather, null);
+    assert.ok(weatherStaticBody.upcomingStations.length >= 1);
+
+    // 5. Corrupted/tampered stored context -> fails safely 409 without touching upstream
+    const instanceD = createQuotaState({ devBudgetLimit: null, sharedBackend: backend });
+    harness.injectCorruptedValue(ctxKeys.liveKey, "{not-valid-json");
+    harness.injectCorruptedValue(ctxKeys.staticKey, JSON.stringify({ schemaVersion: 1, staticContext: { trainNumber: "99999", departureDate: "2026-11-30", stops: [] }, expiresAtMs: clockMs + 60_000 }));
+    const corruptRes = await handleTrainWeatherGet(
+      new NextRequest("https://example.invalid/api/trains/12951/weather?date=2026-11-30"),
+      "12951",
+      {
+        apiKey: "ow-secret",
+        railRadarQuotaState: instanceD,
+        quotaStoreBackend: backend,
+        now: () => clockMs,
+        fetchFn: mockWeatherFetch,
+      }
+    );
+    assert.equal(corruptRes.status, 409);
+    assert.equal((await corruptRes.json()).error.code, "JOURNEY_EXPIRED");
+
+    // 6. Invalid train number / date / non-existent station query rejected safely (400), client coords ignored
+    const badTrainRes = await handleTrainWeatherGet(
+      new NextRequest("https://example.invalid/api/trains/bad!/weather?date=2026-11-30"),
+      "bad!",
+      { apiKey: "ow-secret", railRadarQuotaState: instanceB, quotaStoreBackend: backend, fetchFn: mockWeatherFetch }
+    );
+    assert.equal(badTrainRes.status, 400);
+    const badDateRes = await handleTrainWeatherGet(
+      new NextRequest("https://example.invalid/api/trains/12951/weather?date=2026-13-45"),
+      "12951",
+      { apiKey: "ow-secret", railRadarQuotaState: instanceB, quotaStoreBackend: backend, fetchFn: mockWeatherFetch }
+    );
+    assert.equal(badDateRes.status, 400);
+
+    // 7. Full context expiration (>60m) fails safely 409; Redis read outage fails safely 503 without leaking credentials
+    clockMs += 60 * 60 * 1000;
+    const expiredRes = await handleTrainWeatherGet(
+      new NextRequest("https://example.invalid/api/trains/12951/weather?date=2026-11-30"),
+      "12951",
+      {
+        apiKey: "ow-secret",
+        railRadarQuotaState: createQuotaState({ devBudgetLimit: null, sharedBackend: backend }),
+        quotaStoreBackend: backend,
+        now: () => clockMs,
+        fetchFn: mockWeatherFetch,
+      }
+    );
+    assert.equal(expiredRes.status, 409);
+
+    const outageBackend = new UpstashRestQuotaStoreBackend({
+      restUrl: "https://outage-secret.upstash.io",
+      restToken: "super_secret_token_never_leaked",
+      fetchFn: async () => new Response("{}", { status: 503 }),
+      implementationStage: "deployed-store-verified",
+    });
+    const outageRes = await handleTrainWeatherGet(
+      new NextRequest("https://example.invalid/api/trains/12951/weather?date=2026-11-30"),
+      "12951",
+      {
+        apiKey: "ow-secret",
+        railRadarQuotaState: createQuotaState({ devBudgetLimit: null, sharedBackend: outageBackend }),
+        quotaStoreBackend: outageBackend,
+        now: () => clockMs,
+        fetchFn: mockWeatherFetch,
+      }
+    );
+    assert.equal(outageRes.status, 503);
+    const outageText = await outageRes.text();
+    assert.ok(!outageText.includes("outage-secret.upstash.io"));
+    assert.ok(!outageText.includes("super_secret_token_never_leaked"));
+
+    // 8. Redis write failure during SSR does NOT crash live journey load; quota counters stay untouched
+    const writeFailBackend = {
+      isDurable: true,
+      kind: "external-atomic",
+      consumeRateLimit: backend.consumeRateLimit.bind(backend),
+      incrementUpstreamBudget: backend.incrementUpstreamBudget.bind(backend),
+      getCooldownUntil: backend.getCooldownUntil.bind(backend),
+      setCooldownUntil: backend.setCooldownUntil.bind(backend),
+      reserveUpstreamDispatch: backend.reserveUpstreamDispatch.bind(backend),
+      writeSharedJourneyContext: async () => {
+        throw new Error("Simulated context write timeout");
+      },
+    };
+    const instanceWriteFail = createQuotaState({ devBudgetLimit: null, sharedBackend: writeFailBackend });
+    const stillOkJourney = await getTrainLiveStatus(
+      { number: "12951", date: "2026-11-30", clientKey: "test-ssr" },
+      {
+        apiKey: "rr-secret",
+        quotaState: instanceWriteFail,
+        quotaStoreBackend: writeFailBackend,
+        now: () => clockMs,
+        fetchFn: async () => {
+          railRadarFetches += 1;
+          return new Response(JSON.stringify(mockRailPayload), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        },
+      }
+    );
+    assert.equal(stillOkJourney.trainNumber, "12951");
   } finally {
     for (const k of Object.keys(process.env)) {
       if (!(k in prevEnv)) delete process.env[k];

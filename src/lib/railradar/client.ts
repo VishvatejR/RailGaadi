@@ -13,7 +13,7 @@ import {
   validateProviderEndpointUrl,
 } from "../security/provider-url";
 import { RAILRADAR_CACHE_CONFIG } from "./polling";
-import { saveStaticRouteContextFromLiveJourney } from "./context";
+import { persistSharedEnrichmentJourneyContext } from "./context";
 import {
   buildLiveCacheKey,
   buildRouteCacheKey,
@@ -929,7 +929,12 @@ export async function getTrainLiveStatus(
       quotaState.liveCache.set(cacheKey, parsedJourney, responseTime);
       quotaState.manualRefreshCooldowns.set(cacheKey, responseTime);
       quotaState.failureBackoffUntil.delete(cacheKey);
-      saveStaticRouteContextFromLiveJourney(quotaState, parsedJourney, responseTime);
+      await persistSharedEnrichmentJourneyContext({
+        quotaState,
+        journey: parsedJourney,
+        backend: deps.quotaStoreBackend,
+        nowMs: responseTime,
+      });
       return parsedJourney;
     } catch (error) {
       const normalizedError =

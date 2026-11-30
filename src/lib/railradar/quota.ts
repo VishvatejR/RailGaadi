@@ -52,7 +52,7 @@ export class BoundedTTLCache<T> {
     return entry.value;
   }
 
-  set(key: string, value: T, now = Date.now()): void {
+  set(key: string, value: T, now = Date.now(), ttlOverrideMs?: number): void {
     if (this.entries.has(key)) {
       this.entries.delete(key);
     } else if (this.entries.size >= this.maxEntries) {
@@ -62,9 +62,14 @@ export class BoundedTTLCache<T> {
       }
     }
 
+    const effectiveTtlMs =
+      ttlOverrideMs !== undefined && Number.isFinite(ttlOverrideMs) && ttlOverrideMs > 0
+        ? Math.min(this.ttlMs, ttlOverrideMs)
+        : this.ttlMs;
+
     this.entries.set(key, {
       value,
-      expiresAt: now + this.ttlMs,
+      expiresAt: now + effectiveTtlMs,
     });
   }
 
