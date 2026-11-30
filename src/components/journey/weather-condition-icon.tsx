@@ -62,16 +62,36 @@ interface OpenWeatherAttributionProps {
 }
 
 /**
- * Mandatory visible OpenWeather attribution referencing official OpenWeather brand naming
- * and hyperlink without substituting an unofficial custom icon.
+ * Mandatory visible OpenWeather attribution displaying the unmodified official OpenWeather
+ * logo, required attribution wording, and clickable hyperlink to openweathermap.org.
  */
 export function OpenWeatherAttribution({ dark = false }: OpenWeatherAttributionProps) {
+  const logoSrc = dark
+    ? "/brand/openweather-negative-rgb.png"
+    : "/brand/openweather-master-rgb.png";
+
   return (
     <div
       className={`inline-flex flex-wrap items-center gap-2 text-[11px] ${
         dark ? "text-slate-300" : "text-ink-muted"
       }`}
     >
+      <a
+        href="https://openweathermap.org/"
+        target="_blank"
+        rel="noopener noreferrer"
+        aria-label="OpenWeather"
+        className="inline-flex shrink-0 items-center py-0.5"
+      >
+        {/* Unmodified official OpenWeather RGB screen logo from openweathermap.org brand assets */}
+        <img
+          src={logoSrc}
+          alt="OpenWeather"
+          width={64}
+          height={28}
+          className="h-6 w-auto object-contain"
+        />
+      </a>
       <span>
         Weather data provided by{" "}
         <a

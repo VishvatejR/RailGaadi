@@ -6241,8 +6241,9 @@ test("Step 19.4 DATA-2 & DATA-3 & Saved-train/stale checks: Elevation legend, st
  * Deterministic single-thread Upstash REST API test double executing atomic Lua quota
  * operations strictly inside test memory (NOT a substitute for real deployed database verification).
  */
-function createInMemoryUpstashRestHarness() {
+function createInMemoryUpstashRestHarness(harnessOptions = {}) {
   const store = new Map();
+  const zsets = new Map();
   const hashes = new Map();
   const expirations = new Map();
   let commandCount = 0;
@@ -6251,6 +6252,7 @@ function createInMemoryUpstashRestHarness() {
     const exp = expirations.get(key);
     if (exp !== undefined && nowMs >= exp) {
       store.delete(key);
+      zsets.delete(key);
       expirations.delete(key);
       return null;
     }
@@ -6263,6 +6265,7 @@ function createInMemoryUpstashRestHarness() {
 
   function deleteKey(key) {
     store.delete(key);
+    zsets.delete(key);
     expirations.delete(key);
   }
 
@@ -6286,6 +6289,20 @@ function createInMemoryUpstashRestHarness() {
     if (cmd === "GET") {
       const val = store.has(args[1]) ? store.get(args[1]) : null;
       return new Response(JSON.stringify({ result: val }), { status: 200 });
+    }
+
+    if (cmd === "DEL") {
+      let deleted = 0;
+      for (const k of args.slice(1)) {
+        if (store.has(k) || zsets.has(k) || hashes.has(k)) {
+          deleted += 1;
+        }
+        store.delete(k);
+        zsets.delete(k);
+        hashes.delete(k);
+        expirations.delete(k);
+      }
+      return new Response(JSON.stringify({ result: deleted }), { status: 200 });
     }
 
     if (cmd === "SET") {
@@ -6354,19 +6371,42 @@ function createInMemoryUpstashRestHarness() {
           return new Response(JSON.stringify({ result: ["DENY", "period-uninitialized", "0", "0"] }), { status: 200 });
         }
 
+        const serverNowMs = harnessOptions.serverNowFn ? harnessOptions.serverNowFn() : nowMs;
+        const isSlidingZset = script.includes("ZREMRANGEBYSCORE");
+
         let curShort = 0;
+        let prunedWindow = [];
         if (shortMax > 0) {
-          const rawShort = readKey(shortKey, nowMs);
-          if (rawShort !== null) {
-            curShort = Number(rawShort);
-            if (!Number.isFinite(curShort)) {
+          if (isSlidingZset) {
+            if (!shortWinMs || shortWinMs < 1000) {
+              return new Response(JSON.stringify({ result: ["DENY", "invalid-request", "0", "0"] }), { status: 200 });
+            }
+            if (store.has(shortKey)) {
               return new Response(JSON.stringify({ result: ["DENY", "corrupted-record", "0", "0"] }), { status: 200 });
             }
-          }
-          if (curShort + units > shortMax) {
-            const exp = expirations.get(shortKey);
-            const pttl = exp ? Math.max(1, exp - nowMs) : shortWinMs;
-            return new Response(JSON.stringify({ result: ["DENY", "short-window-exceeded", String(pttl), String(curShort)] }), { status: 200 });
+            const existing = zsets.get(shortKey) ?? [];
+            const cutoff = serverNowMs - shortWinMs;
+            prunedWindow = existing.filter((entry) => entry.score > cutoff).sort((a, b) => a.score - b.score);
+            zsets.set(shortKey, prunedWindow);
+            curShort = prunedWindow.length;
+            if (curShort + units > shortMax) {
+              const oldestScore = prunedWindow[0]?.score ?? serverNowMs;
+              const pttl = Math.max(1, oldestScore + shortWinMs - serverNowMs);
+              return new Response(JSON.stringify({ result: ["DENY", "short-window-exceeded", String(pttl), String(curShort)] }), { status: 200 });
+            }
+          } else {
+            const rawShort = readKey(shortKey, nowMs);
+            if (rawShort !== null) {
+              curShort = Number(rawShort);
+              if (!Number.isFinite(curShort)) {
+                return new Response(JSON.stringify({ result: ["DENY", "corrupted-record", "0", "0"] }), { status: 200 });
+              }
+            }
+            if (curShort + units > shortMax) {
+              const exp = expirations.get(shortKey);
+              const pttl = exp ? Math.max(1, exp - nowMs) : shortWinMs;
+              return new Response(JSON.stringify({ result: ["DENY", "short-window-exceeded", String(pttl), String(curShort)] }), { status: 200 });
+            }
           }
         }
 
@@ -6393,10 +6433,20 @@ function createInMemoryUpstashRestHarness() {
         }
         let nextShort = 0;
         if (shortMax > 0) {
-          nextShort = curShort + units;
-          store.set(shortKey, String(nextShort));
-          if (!expirations.has(shortKey)) {
-            expirations.set(shortKey, nowMs + shortWinMs);
+          if (isSlidingZset) {
+            const entries = zsets.get(shortKey) ?? [];
+            for (let i = 1; i <= units; i += 1) {
+              entries.push({ score: serverNowMs, member: `${serverNowMs}:${nextPeriod}:${i}` });
+            }
+            zsets.set(shortKey, entries);
+            expirations.set(shortKey, serverNowMs + shortWinMs);
+            nextShort = curShort + units;
+          } else {
+            nextShort = curShort + units;
+            store.set(shortKey, String(nextShort));
+            if (!expirations.has(shortKey)) {
+              expirations.set(shortKey, nowMs + shortWinMs);
+            }
           }
         }
         if (cooldownMinMs > 0) {
@@ -7362,4 +7412,342 @@ test("Step 19.7A: Proxy per-request nonce CSP, consistent canonical demo names, 
     ),
     "https://deployed-app.example/journey/12951/2026-11-24?demo=running&zoom=8"
   );
+});
+
+test("Step 20.4B: Distributed RailRadar sliding-window rate limit blocks boundary bursts, clock skew, and invalid rate config", async () => {
+  const { UpstashRestQuotaStoreBackend, buildQuotaStorageKeys } = require("@/lib/quota-upstash");
+  const {
+    QuotaStoreFailureError,
+    resolveProviderAccountingPolicy,
+    reserveAuthoritativeProviderQuota,
+  } = require("@/lib/quota-store");
+  const { getServerDeploymentPolicy } = require("@/lib/policy");
+
+  // 1. Conservative default short-window limit respects RailRadar 10 req/min Hobby cap (5 req / 60s)
+  const defaultPolicy = resolveProviderAccountingPolicy("railradar", Date.UTC(2026, 10, 30));
+  assert.deepEqual(defaultPolicy.shortWindow, { maxRequests: 5, windowMs: 60_000 });
+  assert.equal(defaultPolicy.hasInvalidPeriodConfig, false);
+
+  // 2. Sliding-window ZSET anchored on authoritative server clock stops boundary bursts across instances
+  let serverNowMs = Date.UTC(2026, 10, 30, 12, 0, 10); // t = 10s
+  const harness = createInMemoryUpstashRestHarness({ serverNowFn: () => serverNowMs });
+  const backend = new UpstashRestQuotaStoreBackend({
+    restUrl: "https://sliding-test.upstash.io",
+    restToken: "tok_sliding_test",
+    fetchFn: harness.fetchFn,
+    implementationStage: "deployed-store-verified",
+  });
+
+  const period = {
+    periodId: "railradar-sliding-p1",
+    startsAtMs: 0,
+    endsAtMs: Number.MAX_SAFE_INTEGER,
+    limit: 30,
+    requireInitialized: true,
+  };
+  await backend.initializeAccountingPeriod({
+    provider: "railradar",
+    accountScope: "railradar:sliding-acct",
+    period,
+    initialCount: 0,
+    nowMs: serverNowMs,
+  });
+
+  const shortWindow = { maxRequests: 5, windowMs: 60_000 };
+  // 3 requests at t=10s
+  for (let i = 0; i < 3; i += 1) {
+    const res = await backend.reserveUpstreamDispatch({
+      provider: "railradar",
+      accountScope: "railradar:sliding-acct",
+      units: 1,
+      period,
+      shortWindow,
+      nowMs: serverNowMs,
+    });
+    assert.equal(res.allowed, true);
+  }
+  // Advance to t=59s (near fixed-window edge): reserve remaining 2
+  serverNowMs += 49_000;
+  for (let i = 0; i < 2; i += 1) {
+    const res = await backend.reserveUpstreamDispatch({
+      provider: "railradar",
+      accountScope: "railradar:sliding-acct",
+      units: 1,
+      period,
+      shortWindow,
+      nowMs: serverNowMs,
+    });
+    assert.equal(res.allowed, true);
+  }
+  // Advance to t=61s (would reset a naive 60s fixed window and burst 10 reqs!) + pass skewed client clock (+120s)
+  serverNowMs += 2_000;
+  const skewedInstanceNowMs = serverNowMs + 120_000;
+  const deniedBurst = await backend.reserveUpstreamDispatch({
+    provider: "railradar",
+    accountScope: "railradar:sliding-acct",
+    units: 1,
+    period,
+    shortWindow,
+    nowMs: skewedInstanceNowMs,
+  });
+  assert.equal(deniedBurst.allowed, false);
+  assert.equal(deniedBurst.reason, "short-window-exceeded");
+  // Oldest 3 entries from t=10s expire after t=70s -> advancing to t=71s opens strictly 3 slots while t=59s 2 stay active
+  serverNowMs += 10_000;
+  for (let i = 0; i < 3; i += 1) {
+    const allowedAfterPartialSlide = await backend.reserveUpstreamDispatch({
+      provider: "railradar",
+      accountScope: "railradar:sliding-acct",
+      units: 1,
+      period,
+      shortWindow,
+      nowMs: serverNowMs,
+    });
+    assert.equal(allowedAfterPartialSlide.allowed, true);
+  }
+  const fourthRejected = await backend.reserveUpstreamDispatch({
+    provider: "railradar",
+    accountScope: "railradar:sliding-acct",
+    units: 1,
+    period,
+    shortWindow,
+    nowMs: serverNowMs,
+  });
+  assert.equal(fourthRejected.allowed, false);
+  assert.equal(fourthRejected.reason, "short-window-exceeded");
+
+  // 3. Corrupted shortWindow key fails closed without burning period quota
+  const keys = buildQuotaStorageKeys({
+    provider: "railradar",
+    accountScope: "railradar:sliding-acct",
+    periodId: period.periodId,
+  });
+  harness.injectCorruptedValue(keys.shortWindowKey, "corrupted-string-instead-of-zset");
+  await assert.rejects(
+    () =>
+      backend.reserveUpstreamDispatch({
+        provider: "railradar",
+        accountScope: "railradar:sliding-acct",
+        units: 1,
+        period,
+        shortWindow,
+        nowMs: serverNowMs,
+      }),
+    (err) => err instanceof QuotaStoreFailureError && err.code === "QUOTA_STORE_CORRUPTED"
+  );
+
+  // 4. Configurable rate-limit overrides validate strictly and fail closed when malformed
+  const prevEnv = {
+    max: process.env.RAILRADAR_RATE_LIMIT_MAX_REQUESTS,
+    win: process.env.RAILRADAR_RATE_LIMIT_WINDOW_MS,
+    mode: process.env.APP_DEPLOYMENT_MODE,
+    live: process.env.RAILRADAR_LIVE_ENABLED,
+    rights: process.env.RAILRADAR_USAGE_RIGHTS_APPROVED,
+    acct: process.env.RAILRADAR_ACCOUNT_ID,
+    url: process.env.UPSTASH_REDIS_REST_URL,
+    tok: process.env.UPSTASH_REDIS_REST_TOKEN,
+    ver: process.env.QUOTA_STORE_DEPLOYED_VERIFIED,
+  };
+  try {
+    process.env.APP_DEPLOYMENT_MODE = "restricted-production";
+    process.env.RAILRADAR_LIVE_ENABLED = "1";
+    process.env.RAILRADAR_USAGE_RIGHTS_APPROVED = "1";
+    process.env.RAILRADAR_ACCOUNT_ID = "free-hobby-primary";
+    process.env.UPSTASH_REDIS_REST_URL = "https://safe-db.upstash.io";
+    process.env.UPSTASH_REDIS_REST_TOKEN = "tok_test";
+    process.env.QUOTA_STORE_DEPLOYED_VERIFIED = "1";
+
+    for (const badMax of ["0", "-2", "1.5", "abc", "5000"]) {
+      process.env.RAILRADAR_RATE_LIMIT_MAX_REQUESTS = badMax;
+      process.env.RAILRADAR_RATE_LIMIT_WINDOW_MS = "60000";
+      const badPolicy = getServerDeploymentPolicy({ hasRailRadarKeyOverride: true });
+      assert.equal(badPolicy.hasInvalidConfig, true);
+      assert.equal(badPolicy.liveTracking.enabled, false);
+      assert.equal(badPolicy.liveTracking.reason, "invalid-configuration");
+
+      const blockedDispatch = await reserveAuthoritativeProviderQuota({
+        backend,
+        provider: "railradar",
+        nowMs: serverNowMs,
+      });
+      assert.equal(blockedDispatch?.allowed, false);
+      assert.equal(blockedDispatch?.reason, "store-unavailable");
+    }
+
+    process.env.RAILRADAR_RATE_LIMIT_MAX_REQUESTS = "5";
+    process.env.RAILRADAR_RATE_LIMIT_WINDOW_MS = "500"; // < 1000 ms minimum
+    const badWinPolicy = getServerDeploymentPolicy({ hasRailRadarKeyOverride: true });
+    assert.equal(badWinPolicy.liveTracking.enabled, false);
+    assert.equal(badWinPolicy.liveTracking.reason, "invalid-configuration");
+  } finally {
+    const restore = (k, v) => {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    };
+    restore("RAILRADAR_RATE_LIMIT_MAX_REQUESTS", prevEnv.max);
+    restore("RAILRADAR_RATE_LIMIT_WINDOW_MS", prevEnv.win);
+    restore("APP_DEPLOYMENT_MODE", prevEnv.mode);
+    restore("RAILRADAR_LIVE_ENABLED", prevEnv.live);
+    restore("RAILRADAR_USAGE_RIGHTS_APPROVED", prevEnv.rights);
+    restore("RAILRADAR_ACCOUNT_ID", prevEnv.acct);
+    restore("UPSTASH_REDIS_REST_URL", prevEnv.url);
+    restore("UPSTASH_REDIS_REST_TOKEN", prevEnv.tok);
+    restore("QUOTA_STORE_DEPLOYED_VERIFIED", prevEnv.ver);
+  }
+});
+
+test("Step 20.4B: Quota runtime verify diagnostic route is disabled by default, token-gated, isolated, and self-cleaning", async () => {
+  const { handleQuotaRuntimeVerifyPost } = require("@/lib/quota-verify");
+  const { UpstashRestQuotaStoreBackend, buildQuotaStorageKeys } = require("@/lib/quota-upstash");
+  const { QuotaStoreFailureError } = require("@/lib/quota-store");
+
+  const prevEnabled = process.env.UPSTASH_RUNTIME_VERIFY_ENABLED;
+  const prevToken = process.env.UPSTASH_RUNTIME_VERIFY_TOKEN;
+  try {
+    delete process.env.UPSTASH_RUNTIME_VERIFY_ENABLED;
+    delete process.env.UPSTASH_RUNTIME_VERIFY_TOKEN;
+
+    // 1. Disabled by default -> 404
+    const resDisabled = await handleQuotaRuntimeVerifyPost(
+      new NextRequest("https://example.invalid/api/internal/quota-verify", { method: "POST" })
+    );
+    assert.equal(resDisabled.status, 404);
+
+    // 2. Enabled without valid >=24-char secret token -> 403
+    process.env.UPSTASH_RUNTIME_VERIFY_ENABLED = "1";
+    process.env.UPSTASH_RUNTIME_VERIFY_TOKEN = "very_secure_runtime_verify_secret_token_32chars";
+    const resBadToken = await handleQuotaRuntimeVerifyPost(
+      new NextRequest("https://example.invalid/api/internal/quota-verify", {
+        method: "POST",
+        headers: { "x-quota-verify-token": "wrong-token" },
+      })
+    );
+    assert.equal(resBadToken.status, 403);
+
+    // 3. Valid token executes isolated reserve+exhaust+cleanup cleanly and never exposes secrets or alters real keys
+    const harness = createInMemoryUpstashRestHarness();
+    const realKeys = buildQuotaStorageKeys({
+      provider: "railradar",
+      accountScope: "railradar:free-hobby-primary",
+      periodId: "railradar-cycle-until-2026-12-25",
+    });
+    harness.injectCorruptedValue(realKeys.periodCounterKey, "9");
+
+    const resOk = await handleQuotaRuntimeVerifyPost(
+      new NextRequest("https://example.invalid/api/internal/quota-verify", {
+        method: "POST",
+        headers: { Authorization: "Bearer very_secure_runtime_verify_secret_token_32chars" },
+      }),
+      {
+        fetchFn: harness.fetchFn,
+        restUrlOverride: "https://runtime-verify.upstash.io",
+        restTokenOverride: "upstash_secret_not_leaked",
+      }
+    );
+    assert.equal(resOk.status, 200);
+    const bodyText = await resOk.text();
+    assert.ok(!bodyText.includes("upstash_secret_not_leaked"));
+    assert.ok(!bodyText.includes("runtime-verify.upstash.io"));
+    assert.ok(!bodyText.includes("free-hobby-primary"));
+    const body = JSON.parse(bodyText);
+    assert.equal(body.runtimeVerified, true);
+    assert.equal(body.checks.initializePeriod, "pass");
+    assert.equal(body.checks.firstReserve, "pass");
+    assert.equal(body.checks.secondReserve, "pass");
+    assert.equal(body.checks.exhaustionReject, "pass");
+    assert.ok(body.checks.cleanupDeletedKeys >= 4);
+
+    // Confirm real accounting key remained untouched & delete guard rejects real keys
+    const realCheckBackend = new UpstashRestQuotaStoreBackend({
+      restUrl: "https://runtime-verify.upstash.io",
+      restToken: "tok",
+      fetchFn: harness.fetchFn,
+    });
+    await assert.rejects(
+      () => realCheckBackend.deleteSyntheticVerificationKeys([realKeys.periodCounterKey]),
+      (err) => err instanceof QuotaStoreFailureError && err.code === "QUOTA_STORE_UNCONFIGURED"
+    );
+  } finally {
+    if (prevEnabled === undefined) delete process.env.UPSTASH_RUNTIME_VERIFY_ENABLED;
+    else process.env.UPSTASH_RUNTIME_VERIFY_ENABLED = prevEnabled;
+    if (prevToken === undefined) delete process.env.UPSTASH_RUNTIME_VERIFY_TOKEN;
+    else process.env.UPSTASH_RUNTIME_VERIFY_TOKEN = prevToken;
+  }
+});
+
+test("Step 20.4B: Production live RailRadar + MapTiler CSP + OpenWeather official logo assets and live-mode polling/enrichment guards", () => {
+  const { buildSecurityHeaders } = require("@/lib/security/headers");
+  const { getServerDeploymentPolicy } = require("@/lib/policy");
+  const { getJourneyPollingConfig } = require("@/lib/railradar/polling");
+
+  const prevEnv = { ...process.env };
+  try {
+    process.env.NODE_ENV = "production";
+    process.env.APP_DEPLOYMENT_MODE = "restricted-production";
+    delete process.env.PORTFOLIO_MODE_ENABLED;
+    process.env.NEXT_PUBLIC_APP_URL = "https://rail-gaadi-silk.vercel.app";
+    process.env.UPSTASH_REDIS_REST_URL = "https://safe-db.upstash.io";
+    process.env.UPSTASH_REDIS_REST_TOKEN = "tok_test";
+    process.env.QUOTA_STORE_DEPLOYED_VERIFIED = "1";
+    process.env.RAILRADAR_ACCOUNT_ID = "free-hobby-primary";
+    process.env.RAILRADAR_PERIOD_ID = "railradar-cycle-until-2026-12-25";
+    process.env.RAILRADAR_PERIOD_LIMIT = "30";
+    process.env.RAILRADAR_LIVE_ENABLED = "1";
+    process.env.RAILRADAR_USAGE_RIGHTS_APPROVED = "1";
+    process.env.NEXT_PUBLIC_RAILRADAR_AUTO_POLLING = "false";
+    process.env.NEXT_PUBLIC_MAPTILER_KEY = "pk_mock_origin_restricted";
+    process.env.MAPTILER_ENABLED = "1";
+    process.env.MAPTILER_PRODUCTION_KEY_READY = "1";
+    process.env.WEATHER_ENABLED = "0";
+    process.env.ELEVATION_ENABLED = "0";
+    process.env.DISCOVERY_ENABLED = "0";
+
+    const policy = getServerDeploymentPolicy({ hasRailRadarKeyOverride: true });
+    assert.equal(policy.mode, "restricted-production");
+    assert.equal(policy.liveTracking.enabled, true);
+    assert.equal(policy.mapTiles.enabled, true);
+    assert.equal(policy.weather.enabled, false);
+    assert.equal(policy.elevation.enabled, false);
+    assert.equal(policy.discovery.enabled, false);
+    assert.equal(policy.trustedProxyMode, "none");
+
+    const polling = getJourneyPollingConfig();
+    assert.equal(polling.enabled, false);
+    assert.equal(polling.intervalMs, null);
+
+    const headers = buildSecurityHeaders({ nonce: "testnonce==" });
+    const csp = headers.find((h) => h.key === "Content-Security-Policy")?.value ?? "";
+    assert.ok(csp.includes("connect-src 'self' https://api.maptiler.com"));
+    assert.ok(csp.includes("img-src 'self' data: blob: https://api.maptiler.com"));
+    assert.ok(csp.includes("font-src 'self' https://api.maptiler.com"));
+    assert.ok(csp.includes("worker-src 'self' blob:"));
+    assert.ok(!csp.includes("*"));
+    assert.ok(!csp.includes("unsafe-eval"));
+
+    // Official OpenWeather unmodified screen PNG logos present on disk & attribution references them
+    assert.ok(fs.existsSync(path.join(projectRoot, "public/brand/openweather-master-rgb.png")));
+    assert.ok(fs.existsSync(path.join(projectRoot, "public/brand/openweather-negative-rgb.png")));
+    const attribSource = fs.readFileSync(
+      path.join(srcRoot, "components/journey/weather-condition-icon.tsx"),
+      "utf8"
+    );
+    assert.ok(attribSource.includes("/brand/openweather-master-rgb.png"));
+    assert.ok(attribSource.includes("/brand/openweather-negative-rgb.png"));
+    assert.ok(attribSource.includes("Weather data provided by"));
+    assert.ok(attribSource.includes("https://openweathermap.org/"));
+
+    const mapSource = fs.readFileSync(
+      path.join(srcRoot, "components/journey/journey-map.tsx"),
+      "utf8"
+    );
+    assert.ok(mapSource.includes("https://api.maptiler.com/resources/logo.svg"));
+    assert.ok(mapSource.includes("https://www.maptiler.com"));
+  } finally {
+    for (const k of Object.keys(process.env)) {
+      if (!(k in prevEnv)) delete process.env[k];
+    }
+    for (const [k, v] of Object.entries(prevEnv)) {
+      if (v !== undefined) process.env[k] = v;
+    }
+  }
 });

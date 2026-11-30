@@ -6,6 +6,7 @@ import type {
 import {
   getQuotaStoreBackendInfo,
   hasStableProviderAccountScope,
+  resolveProviderAccountingPolicy,
 } from "./quota-store";
 import { resolveConfiguredUpstashBackend } from "./quota-upstash";
 
@@ -266,7 +267,8 @@ export function getServerDeploymentPolicy(
     process.env.RAILRADAR_USAGE_RIGHTS_APPROVED,
     false
   );
-  if (railFlag.malformed || railRights.malformed) {
+  const railAccountingPolicy = resolveProviderAccountingPolicy("railradar");
+  if (railFlag.malformed || railRights.malformed || railAccountingPolicy.hasInvalidPeriodConfig) {
     hasInvalidConfig = true;
   }
   const hasRailKey =
@@ -278,10 +280,10 @@ export function getServerDeploymentPolicy(
       "disabled-by-policy",
       "Live train search and tracking are disabled in portfolio mode (curated sample catalog active)."
     );
-  } else if (railFlag.malformed || railRights.malformed) {
+  } else if (railFlag.malformed || railRights.malformed || railAccountingPolicy.hasInvalidPeriodConfig) {
     liveTracking = gateDisabled(
       "invalid-configuration",
-      "Live rail tracking configuration is invalid."
+      "Live rail tracking or rate-limit configuration is invalid."
     );
   } else if (!railFlag.value) {
     liveTracking = gateDisabled(

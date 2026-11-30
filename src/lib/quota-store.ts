@@ -299,6 +299,37 @@ function parseIsoMsOrNull(raw: string | undefined): number | null {
   return Number.isFinite(ms) ? ms : null;
 }
 
+const RATE_LIMIT_MAX_UPPER_BOUND = 1000;
+const RATE_LIMIT_MIN_WINDOW_MS = 1000;
+const RATE_LIMIT_MAX_WINDOW_MS = 3_600_000;
+
+function parseBoundedStrictPositiveInt(
+  raw: string | undefined,
+  minValue: number,
+  maxValue: number
+): { readonly value: number | null; readonly invalid: boolean } {
+  if (raw === undefined) {
+    return { value: null, invalid: false };
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { value: null, invalid: false };
+  }
+  if (!/^\d+$/.test(trimmed)) {
+    return { value: null, invalid: true };
+  }
+  const parsed = Number.parseInt(trimmed, 10);
+  if (
+    !Number.isSafeInteger(parsed) ||
+    parsed < minValue ||
+    parsed > maxValue ||
+    String(parsed) !== trimmed
+  ) {
+    return { value: null, invalid: true };
+  }
+  return { value: parsed, invalid: false };
+}
+
 /**
  * Resolves explicit configured accounting period schedule per provider.
  * Critically, RailRadar NEVER assumes midnight on the 1st calendar day of a month
@@ -327,7 +358,8 @@ export function resolveProviderAccountingPolicy(
     overpass: 1_000,
   };
   const defaultShortWindows: Record<QuotaProviderId, UpstreamShortWindowConfig> = {
-    railradar: { maxRequests: 30, windowMs: 60_000 },
+    // Conservative 5 req / 60s sliding-window default respects RailRadar 10 req/min Hobby limit cleanly.
+    railradar: { maxRequests: 5, windowMs: 60_000 },
     opentopography: { maxRequests: 15, windowMs: 60_000 },
     openweather: { maxRequests: 50, windowMs: 60_000 },
     overpass: { maxRequests: 10, windowMs: 60_000 },
@@ -343,6 +375,25 @@ export function resolveProviderAccountingPolicy(
       limit = parsed;
     }
   }
+
+  const parsedRateMax = parseBoundedStrictPositiveInt(
+    process.env[`${prefix}_RATE_LIMIT_MAX_REQUESTS`],
+    1,
+    RATE_LIMIT_MAX_UPPER_BOUND
+  );
+  const parsedRateWindowMs = parseBoundedStrictPositiveInt(
+    process.env[`${prefix}_RATE_LIMIT_WINDOW_MS`],
+    RATE_LIMIT_MIN_WINDOW_MS,
+    RATE_LIMIT_MAX_WINDOW_MS
+  );
+  if (parsedRateMax.invalid || parsedRateWindowMs.invalid) {
+    hasInvalidPeriodConfig = true;
+  }
+  const baseShortWindow = defaultShortWindows[provider];
+  const shortWindow: UpstreamShortWindowConfig = {
+    maxRequests: parsedRateMax.value ?? baseShortWindow.maxRequests,
+    windowMs: parsedRateWindowMs.value ?? baseShortWindow.windowMs,
+  };
 
   // Require full paired start+end when configuring an explicit schedule.
   if (explicitStartIso || explicitEndIso) {
@@ -363,7 +414,7 @@ export function resolveProviderAccountingPolicy(
       } else {
         return {
           period,
-          shortWindow: defaultShortWindows[provider],
+          shortWindow,
           hasInvalidPeriodConfig,
         };
       }
@@ -400,7 +451,7 @@ export function resolveProviderAccountingPolicy(
 
   return {
     period: fallbackPeriod,
-    shortWindow: defaultShortWindows[provider],
+    shortWindow,
     hasInvalidPeriodConfig,
   };
 }

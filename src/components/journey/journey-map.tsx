@@ -2787,14 +2787,34 @@ export function JourneyMap({
         </div>
       ) : null}
 
-      {/* Legend & attribution guard */}
+      {/* Legend, MapTiler watermark & attribution guard */}
 
-      {/* Minimal Legend (positioned bottom-left; max-width leaves room for compact attribution icon on narrow viewports and expanded attribution text on sm+) */}
-      {!selectedStation &&
-      !selectedElevationSample &&
-      !(weatherLayerEnabled && (selectedWeatherItem || (!weatherData && !dismissedHints.weather))) &&
-      !(exploreLayerEnabled && (selectedDiscoveryFeature || (!discoveryData && !dismissedHints.explore))) ? (
-        <div className="pointer-events-none absolute bottom-2.5 left-2.5 z-10 flex flex-wrap items-center gap-x-3 gap-y-1 rounded-control border border-white/12 bg-slate-950/85 px-2.5 py-1.5 text-[11px] text-slate-300 backdrop-blur-sm max-w-[calc(100%-3.5rem)] sm:max-w-[calc(100%-19rem)]">
+      {/* Minimal Legend & required MapTiler Free-plan logo (positioned bottom-left; clears compact mobile attribution on bottom-right) */}
+      <div className="pointer-events-none absolute bottom-2.5 left-2.5 z-10 flex max-w-[calc(100%-3.5rem)] flex-col items-start gap-1.5 sm:max-w-[calc(100%-19rem)]">
+        {mapTilesEnabled && !isPortfolioBasemapActive && !isOfflineBasemapActive && !styleFailure ? (
+          <a
+            href="https://www.maptiler.com"
+            target="_blank"
+            rel="noopener noreferrer"
+            aria-label="MapTiler"
+            className="pointer-events-auto inline-flex items-center rounded border border-white/10 bg-slate-950/75 px-1.5 py-0.5 backdrop-blur-sm transition-opacity hover:opacity-95 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
+          >
+            {/* Required MapTiler Free-plan logo alongside TileJSON attribution */}
+            <img
+              src="https://api.maptiler.com/resources/logo.svg"
+              alt="MapTiler"
+              width={78}
+              height={20}
+              className="h-4 w-auto object-contain"
+            />
+          </a>
+        ) : null}
+
+        {!selectedStation &&
+        !selectedElevationSample &&
+        !(weatherLayerEnabled && (selectedWeatherItem || (!weatherData && !dismissedHints.weather))) &&
+        !(exploreLayerEnabled && (selectedDiscoveryFeature || (!discoveryData && !dismissedHints.explore))) ? (
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-control border border-white/12 bg-slate-950/85 px-2.5 py-1.5 text-[11px] text-slate-300 backdrop-blur-sm">
           <span className="inline-flex items-center gap-1.5">
             <span
               className="h-0.5 w-3.5 rounded-full bg-blue-500"
@@ -2846,6 +2866,7 @@ export function JourneyMap({
           ) : null}
         </div>
       ) : null}
+      </div>
     </section>
   );
 }

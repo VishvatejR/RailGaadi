@@ -105,18 +105,31 @@ if requireInit and initExists == 0 then
   return {"DENY", "period-uninitialized", "0", "0"}
 end
 
+local serverTime = redis.call("TIME")
+local serverNowMs = tonumber(serverTime[1]) * 1000 + math.floor(tonumber(serverTime[2]) / 1000)
+
 local curShort = 0
 if shortMax and shortMax > 0 then
-  local rawShort = redis.call("GET", KEYS[5])
-  if rawShort then
-    curShort = tonumber(rawShort)
-    if not curShort then
-      return {"DENY", "corrupted-record", "0", "0"}
-    end
+  if not shortWinMs or shortWinMs < 1000 then
+    return {"DENY", "invalid-request", "0", "0"}
   end
+  local shortKeyType = redis.call("TYPE", KEYS[5])["ok"]
+  if shortKeyType ~= "none" and shortKeyType ~= "zset" then
+    return {"DENY", "corrupted-record", "0", "0"}
+  end
+  local cutoffScore = serverNowMs - shortWinMs
+  redis.call("ZREMRANGEBYSCORE", KEYS[5], "-inf", cutoffScore)
+  curShort = redis.call("ZCARD", KEYS[5])
   if curShort + units > shortMax then
-    local pttl = redis.call("PTTL", KEYS[5])
-    if pttl < 1 then pttl = shortWinMs end
+    local oldest = redis.call("ZRANGE", KEYS[5], 0, 0, "WITHSCORES")
+    local pttl = shortWinMs
+    if oldest and oldest[2] then
+      local oldestScore = tonumber(oldest[2])
+      if oldestScore then
+        pttl = (oldestScore + shortWinMs) - serverNowMs
+        if pttl < 1 then pttl = 1 end
+      end
+    end
     return {"DENY", "short-window-exceeded", tostring(pttl), tostring(curShort)}
   end
 end
@@ -146,10 +159,11 @@ end
 
 local newShort = 0
 if shortMax and shortMax > 0 then
-  newShort = redis.call("INCRBY", KEYS[5], units)
-  if newShort == units then
-    redis.call("PEXPIRE", KEYS[5], shortWinMs)
+  for i = 1, units do
+    redis.call("ZADD", KEYS[5], serverNowMs, tostring(serverNowMs) .. ":" .. tostring(newPeriod) .. ":" .. tostring(i))
   end
+  redis.call("PEXPIRE", KEYS[5], shortWinMs)
+  newShort = curShort + units
 end
 
 if cooldownMinMs and cooldownMinMs > 0 then
@@ -929,6 +943,26 @@ return {"OK"}
       activePeriodId: params.nextPeriod.periodId,
       ledgerEntryRecorded: code === "ROLLED_OVER",
     };
+  }
+
+  /**
+   * Deletes ONLY explicitly prefixed isolated synthetic verification keys.
+   * Refuses any key outside `railgaadi:quota:v1:railradar:vercel_runtime_verify_*`.
+   */
+  async deleteSyntheticVerificationKeys(keys: readonly string[]): Promise<number> {
+    if (keys.length === 0) {
+      return 0;
+    }
+    for (const key of keys) {
+      if (!/^railgaadi:quota:v1:railradar:vercel_runtime_verify_[a-z0-9_]+:/.test(key)) {
+        throw new QuotaStoreFailureError(
+          "QUOTA_STORE_UNCONFIGURED",
+          "Refusing to delete non-synthetic quota storage key during diagnostic cleanup."
+        );
+      }
+    }
+    const deleted = await this.executeCommand(["DEL", ...keys]);
+    return typeof deleted === "number" ? deleted : Number.parseInt(String(deleted ?? "0"), 10) || 0;
   }
 }
 
