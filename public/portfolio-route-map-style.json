@@ -1,0 +1,14 @@
+{
+  "version": 8,
+  "name": "RailGaadi Portfolio Route Map",
+  "sources": {},
+  "layers": [
+    {
+      "id": "portfolio-corridor-background",
+      "type": "background",
+      "paint": {
+        "background-color": "#08111E"
+      }
+    }
+  ]
+}

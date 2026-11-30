@@ -1,0 +1,14 @@
+{
+  "version": 8,
+  "name": "RailGaadi Offline Dev Verification Style",
+  "sources": {},
+  "layers": [
+    {
+      "id": "background",
+      "type": "background",
+      "paint": {
+        "background-color": "#08111E"
+      }
+    }
+  ]
+}
